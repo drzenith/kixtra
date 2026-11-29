@@ -17,6 +17,11 @@ class Store(context: Context) {
         get() = prefs.getBoolean("bg_audio", true)
         set(v) = prefs.edit { putBoolean("bg_audio", v) }
 
+    /** When a stream you're watching live raids another channel, go with it. */
+    var autoRaid: Boolean
+        get() = prefs.getBoolean("auto_raid", true)
+        set(v) = prefs.edit { putBoolean("auto_raid", v) }
+
     var pipEnabled: Boolean
         get() = prefs.getBoolean("pip", true)
         set(v) = prefs.edit { putBoolean("pip", v) }

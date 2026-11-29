@@ -32,6 +32,7 @@ fun SettingsScreen(actions: Actions) {
     val store = actions.store
     var bg by remember { mutableStateOf(store.backgroundAudio) }
     var pip by remember { mutableStateOf(store.pipEnabled) }
+    var raid by remember { mutableStateOf(store.autoRaid) }
     var chat by remember { mutableStateOf(store.chatEnabled) }
     var rewind by remember { mutableStateOf(store.rewindableLive) }
     var mature by remember { mutableStateOf(store.hideMature) }
@@ -65,6 +66,9 @@ fun SettingsScreen(actions: Actions) {
                 "Live streams play their VOD at the live point, so you can scroll back anytime. Turn off for the plain live stream (a few seconds less delay, no rewinding).",
                 rewind,
             ) { rewind = it; store.rewindableLive = it }
+            Toggle("Follow raids", "When the streamer you're watching live raids another channel, switch to that stream", raid) {
+                raid = it; store.autoRaid = it
+            }
             Toggle("Picture-in-picture", "Press Home while watching to keep the video in a small window", pip) {
                 pip = it; store.pipEnabled = it
             }

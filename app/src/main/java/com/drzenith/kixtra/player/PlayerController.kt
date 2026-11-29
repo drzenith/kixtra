@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import com.drzenith.kixtra.chat.ChatSource
 import com.drzenith.kixtra.chat.LiveChat
 import com.drzenith.kixtra.chat.ReplayChat
+import com.drzenith.kixtra.chat.StreamEvents
 import com.drzenith.kixtra.chat.parseKickTime
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -334,11 +335,15 @@ class PlayerController(private val context: Context, private val store: Store) {
                 }
                 // A live VOD whose stream just ended: Kick retires the recording's playlist, so
                 // continue in the finished VOD instead of reloading the dead one.
-                if (p is Playable.Vod && p.growing) {
+                // Same for the plain live stream. Kick's API can say "live" for a little while
+                // after the stream stops, so a dead playlist (HTTP error) is re-checked a few times.
+                if ((p is Playable.Vod && p.growing) || p is Playable.Live) {
                     if (endJob?.isActive == true) return
+                    val httpError = e.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                        e.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
                     endJob = scope.launch {
-                        if (streamEnded(p)) switchToFinishedVod(p)
-                        else if (current.value == p) handleError(e, p)
+                        val over = streamEnded(p) || (httpError && confirmEnded(p))
+                        if (over) onStreamOver(p) else if (current.value == p) handleError(e, p)
                     }
                     return
                 }
@@ -346,6 +351,7 @@ class PlayerController(private val context: Context, private val store: Store) {
             }
         })
         initLoops()
+        scope.launch { current.collect { syncEvents(it) } }
     }
 
     private fun handleError(e: PlaybackException, p: Playable?) {
@@ -373,11 +379,135 @@ class PlayerController(private val context: Context, private val store: Store) {
 
     private var endJob: Job? = null
 
-    /** Is the stream behind this live VOD over? (Offline, or live again with a new stream.) */
-    private suspend fun streamEnded(p: Playable.Vod): Boolean {
+    /** Is the stream being watched over? (Offline, or live again with a new stream.) */
+    private suspend fun streamEnded(p: Playable): Boolean {
+        if (stopSeenFor == p.channel.id) return true
+        val id = when (p) {
+            is Playable.Vod -> p.video.livestreamId
+            is Playable.Live -> p.channel.live?.id ?: 0L
+            else -> return false
+        }
         val ch = runCatching { KickApi.channel(p.channel.slug) }.getOrNull() ?: return false
         val live = ch.live ?: return true
-        return p.video.livestreamId > 0 && live.id != p.video.livestreamId
+        return id > 0 && live.id != id
+    }
+
+    /** Re-checks for ~15s (Kick's API lags the stream stopping). */
+    private suspend fun confirmEnded(p: Playable): Boolean {
+        repeat(3) {
+            delay(5_000)
+            if (current.value != p) return false
+            if (streamEnded(p)) return true
+        }
+        return false
+    }
+
+    /** The stream that was playing has ended (shown instead of the video). */
+    val ended = MutableStateFlow<String?>(null)
+
+    /** Channel id whose "stream stopped" event we saw (live events socket). */
+    @Volatile private var stopSeenFor = 0L
+    /** Raid seen for the watched channel: target slug + when. */
+    private var raid: Pair<String, Long>? = null
+    private var events: StreamEvents? = null
+    private var eventsFor = 0L
+
+    /** At (or close to) the live point, as opposed to watching the live VOD from behind. */
+    private fun nearLive(p: Playable): Boolean = when (p) {
+        is Playable.Live -> true
+        is Playable.Vod -> p.growing && (atLive.value ||
+            player.duration - player.currentPosition < liveEdgeOffsetMs() + growthCadenceMs() + 30_000)
+        else -> false
+    }
+
+    /** Stream over: at live, say so (or follow the raid); from behind, carry on in the VOD. */
+    private suspend fun onStreamOver(p: Playable) {
+        if (current.value != p || ended.value != null) return
+        if (p is Playable.Vod && !nearLive(p)) {
+            switchToFinishedVod(p)
+            return
+        }
+        if (followRaid(p)) return
+        Log.i(tag, "live stream ended")
+        saveProgress()
+        refreshJob?.cancel()
+        releasePreview()
+        player.stop()
+        loading.value = false
+        error.value = null
+        ended.value = null
+        notice.value = null
+        ended.value = "Live stream ended"
+        // A raid announced just after the stream stopped still gets followed.
+        delay(20_000)
+        if (current.value == p) followRaid(p)
+    }
+
+    /** Follows a recent raid from [p]'s channel into the raided stream, if that's on. */
+    private fun followRaid(p: Playable): Boolean {
+        val (slug, at) = raid ?: return false
+        if (!store.autoRaid || System.currentTimeMillis() - at > 5 * 60_000) return false
+        if (current.value != p || !(nearLive(p) || ended.value != null)) return false
+        raid = null
+        Log.i(tag, "following raid to $slug")
+        val from = p.channel.username
+        playLive(slug)
+        notice.value = "$from raided $slug"
+        return true
+    }
+
+    /** Opens the finished VOD of a stream that just ended (from the "ended" screen). */
+    fun watchEndedVod() {
+        val p = current.value ?: return
+        val lsId = (p as? Playable.Vod)?.video?.livestreamId ?: p.channel.live?.id ?: 0L
+        val pos = if (p is Playable.Vod) player.currentPosition.coerceAtLeast(0) else 0L
+        scope.launch {
+            loading.value = true
+            val vod = runCatching { KickApi.videos(p.channel.slug) }.getOrNull()
+                ?.let { list -> list.firstOrNull { it.livestreamId == lsId && !it.isLive } ?: list.firstOrNull { !it.isLive } }
+            loading.value = false
+            if (current.value != p) return@launch
+            if (vod == null) {
+                notice.value = "Kick hasn't published the VOD yet, try again in a minute"
+                return@launch
+            }
+            play(Playable.Vod(p.channel.copy(live = null), vod), startAtMs = pos)
+        }
+    }
+
+    /** Keeps a stream-events socket open for the live channel being watched. */
+    private fun syncEvents(p: Playable?) {
+        val want = p?.takeIf { (it is Playable.Live || (it is Playable.Vod && it.growing)) && it.channel.id != 0L }
+        val id = want?.channel?.id ?: 0L
+        if (id == eventsFor) return
+        events?.stop()
+        events = null
+        eventsFor = id
+        stopSeenFor = 0L
+        raid = null
+        if (want == null) return
+        events = StreamEvents(
+            want.channel.id, want.channel.chatroomId, want.channel.slug, scope,
+            onStreamStopped = {
+                scope.launch {
+                    stopSeenFor = want.channel.id
+                    // At the live point only a few seconds are left: say it's over (or follow the
+                    // raid). Watching from behind, the periodic check moves you to the VOD.
+                    val cur = current.value ?: return@launch
+                    if (cur.channel.id == want.channel.id && nearLive(cur)) {
+                        delay(3_000) // the raid notice usually arrives around the same time
+                        onStreamOver(cur)
+                    }
+                }
+            },
+            onRaid = { slug ->
+                scope.launch {
+                    raid = slug to System.currentTimeMillis()
+                    val cur = current.value ?: return@launch
+                    if (cur.channel.id == want.channel.id) followRaid(cur)
+                }
+            },
+        ).also { it.start() }
     }
 
     /** Waits (up to ~10 min) for Kick to list the finished VOD, then continues in it. */
@@ -411,8 +541,8 @@ class PlayerController(private val context: Context, private val store: Store) {
             var stalledSince = 0L
             while (isActive) {
                 delay(5_000)
-                val p = current.value as? Playable.Vod
-                if (p == null || !p.growing || loading.value) {
+                val p = current.value
+                if (p == null || !((p is Playable.Vod && p.growing) || p is Playable.Live) || loading.value || ended.value != null) {
                     stalledSince = 0L
                     continue
                 }
@@ -423,7 +553,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                 if (due && endJob?.isActive != true) {
                     lastCheck = now
                     stalledSince = 0L
-                    endJob = scope.launch { if (streamEnded(p)) switchToFinishedVod(p) }
+                    endJob = scope.launch { if (streamEnded(p)) onStreamOver(p) }
                 }
             }
         }
@@ -471,6 +601,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         current.value = null
         syncChat()
         error.value = null
+        ended.value = null
         loading.value = true
         resolveJob = scope.launch {
             try {
@@ -539,6 +670,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         current.value = p
         syncChat()
         error.value = null
+        ended.value = null
         qualities.value = emptyList()
         load(p, startPositionMs = startAtMs)
     }
@@ -552,6 +684,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         current.value = null
         syncChat()
         error.value = null
+        ended.value = null
         loading.value = true
         resolveJob = scope.launch {
             try {
@@ -711,6 +844,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         val p = current.value ?: return
         val pos = if (keepPosition && p is Playable.Vod) player.currentPosition else null
         error.value = null
+        ended.value = null
         load(p, pos)
     }
 
@@ -726,7 +860,7 @@ class PlayerController(private val context: Context, private val store: Store) {
             val wait = 15_000 - (System.currentTimeMillis() - lastRefreshAt)
             if (wait > 0) delay(wait)
             // Stream over? Then continue in (or finish on) the published VOD.
-            if (streamEnded(p)) switchToFinishedVod(p) else reload(keepPosition = true)
+            if (streamEnded(p)) onStreamOver(p) else reload(keepPosition = true)
         }
     }
 
@@ -1086,6 +1220,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         current.value = null
         syncChat()
         error.value = null
+        ended.value = null
         qualities.value = emptyList()
     }
 }

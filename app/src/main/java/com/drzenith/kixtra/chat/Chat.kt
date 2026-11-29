@@ -65,7 +65,7 @@ fun parseKickTime(value: String?): Instant? {
 private const val MAX_MESSAGES = 250
 
 /** WebSocket client with keep-alive pings, so a dead connection is detected and reconnected. */
-private val wsClient by lazy {
+internal val wsClient by lazy {
     Http.client.newBuilder().pingInterval(25, java.util.concurrent.TimeUnit.SECONDS).build()
 }
 

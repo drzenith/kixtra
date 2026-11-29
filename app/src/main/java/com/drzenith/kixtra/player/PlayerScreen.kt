@@ -65,6 +65,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.ui.res.painterResource
@@ -192,6 +193,7 @@ fun PlayerScreen(actions: Actions) {
     val current by pc.current.collectAsState()
     val loading by pc.loading.collectAsState()
     val error by pc.error.collectAsState()
+    val ended by pc.ended.collectAsState()
     val qualities by pc.qualities.collectAsState()
     val selectedQ by pc.selectedQuality.collectAsState()
     val speed by pc.speed.collectAsState()
@@ -338,6 +340,11 @@ fun PlayerScreen(actions: Actions) {
             )
             when {
                 loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                ended != null -> Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(ended ?: "", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.padding(4.dp))
+                    OutlinedButton(onClick = { pc.watchEndedVod() }) { Text("Watch VOD", color = Color.White) }
+                }
                 error != null -> Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(error ?: "", color = Color.White)
                     Spacer(Modifier.padding(4.dp))
@@ -1010,6 +1017,7 @@ fun MiniPlayer(actions: Actions, modifier: Modifier = Modifier) {
     val pc = actions.player
     val loading by pc.loading.collectAsState()
     val error by pc.error.collectAsState()
+    val ended by pc.ended.collectAsState()
     val playing by pc.isPlaying.collectAsState()
     var dragX by remember { mutableFloatStateOf(0f) }
     val widthPx = with(LocalDensity.current) { MINI_WIDTH.toPx() }
@@ -1045,8 +1053,8 @@ fun MiniPlayer(actions: Actions, modifier: Modifier = Modifier) {
         ) {
             when {
                 loading -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), strokeWidth = 3.dp)
-                error != null -> Text(
-                    "Playback error",
+                ended != null || error != null -> Text(
+                    if (ended != null) "Stream ended" else "Playback error",
                     color = Color.White,
                     fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.Center),
