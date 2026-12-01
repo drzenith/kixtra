@@ -124,6 +124,12 @@ class PlayerController(private val context: Context, private val store: Store) {
 
     /** Set if Kick's playlist didn't grow when re-checked; we then fall back to reloading it. */
     private var snapshotMode = false
+    /** The live VOD is playing from the stream's permanent recording link (see liveDvrUrl). */
+    @Volatile private var onRecording = false
+    /** The recording link didn't grow for this playable: use the playback link instead. */
+    private var recordingFailed = false
+    /** Test build: which playable we've already announced the live VOD source for. */
+    private var sourceNoticeFor: Playable? = null
 
     private val hlsFactory = HlsMediaSource.Factory(DefaultDataSource.Factory(context))
         .setPlaylistParserFactory(GrowingPlaylistParserFactory { stripEndList })
@@ -358,6 +364,14 @@ class PlayerController(private val context: Context, private val store: Store) {
                 // Kick's playlist didn't grow when re-checked: fall back to reloading fresh copies.
                 val stuck = generateSequence(e as Throwable) { it.cause }
                     .any { it is HlsPlaylistTracker.PlaylistStuckException }
+                // On the recording link: fall back to the playback link (which grows) first.
+                if (stuck && p is Playable.Vod && p.growing && onRecording && !recordingFailed) {
+                    Log.i(tag, "Recording link did not grow; switching to the playback link")
+                    recordingFailed = true
+                    notice.value = "Test: recording link didn't update, using playback link"
+                    reload(keepPosition = true)
+                    return
+                }
                 if (stuck && p is Playable.Vod && p.growing && !snapshotMode) {
                     Log.i(tag, "Live VOD playlist did not grow; switching to reload mode")
                     snapshotMode = true
@@ -424,6 +438,17 @@ class PlayerController(private val context: Context, private val store: Store) {
     private suspend fun onStreamOver(p: Playable) {
         if (current.value != p || ended.value != null) return
         if (p is Playable.Vod && !nearLive(p)) {
+            if (onRecording) {
+                // Same link as the finished VOD: just let the playlist end (it gains its end
+                // marker on the next refresh) and keep playing.
+                if (stripEndList) {
+                    Log.i(tag, "stream ended; recording link becomes the finished VOD")
+                    stripEndList = false
+                    notice.value = "Stream ended, the VOD continues"
+                    if (player.playerError != null) player.prepare()
+                }
+                return
+            }
             switchToFinishedVod(p)
             return
         }
@@ -664,7 +689,10 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 
     fun play(p: Playable, startAtMs: Long? = null) {
-        if (p != current.value) snapshotMode = false
+        if (p != current.value) {
+            snapshotMode = false
+            recordingFailed = false
+        }
         atLive.value = false
         saveProgress()
         current.value = p
@@ -722,13 +750,13 @@ class PlayerController(private val context: Context, private val store: Store) {
         loadJob = scope.launch {
             try {
                 var p = p
-                var dvrUrl: String? = null
+                var dvrUrl: KickApi.DvrLink? = null
                 val url: String
                 val metaTitle: String
                 // Live channel opened at its live point: if Kick has no VOD for it yet, play the
                 // plain live stream instead.
                 if (p is Playable.Vod && p.dvr && p.startAtLive) {
-                    dvrUrl = KickApi.liveDvrUrl(p.channel)
+                    dvrUrl = KickApi.liveDvrUrl(p.channel, useRecording = !recordingFailed)
                     if (dvrUrl == null && p.channel.live?.playbackUrl != null) {
                         p = Playable.Live(p.channel)
                         current.value = p
@@ -744,9 +772,17 @@ class PlayerController(private val context: Context, private val store: Store) {
                     }
                     is Playable.Vod -> {
                         url = if (p.dvr) {
-                            (dvrUrl ?: KickApi.liveDvrUrl(p.channel))
+                            val link = (dvrUrl ?: KickApi.liveDvrUrl(p.channel, useRecording = !recordingFailed))
                                 ?: throw IllegalStateException("This stream has no VOD yet")
+                            onRecording = link.recording
+                            Log.i(tag, "live VOD via ${if (link.recording) "recording" else "playback"} link: ${link.url}")
+                            if (sourceNoticeFor != p) {
+                                sourceNoticeFor = p
+                                notice.value = if (link.recording) "Test: live VOD via recording link" else "Test: live VOD via playback link"
+                            }
+                            link.url
                         } else {
+                            onRecording = false
                             KickApi.vodUrl(p.video, p.channel.id)
                         }
                         metaTitle = p.video.title

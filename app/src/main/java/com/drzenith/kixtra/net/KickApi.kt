@@ -133,36 +133,42 @@ object KickApi {
 
     /** Resolves a playable m3u8 for a VOD, including VODs of streams that are still live. */
     suspend fun vodUrl(video: Video, channelId: Long = 0): String {
-        var vodId = video.vodId
-        var detailSource: String? = null
-        if (vodId == null && video.uuid != null) {
-            runCatching {
-                val d = Http.getJson("https://kick.com/api/v1/video/${enc(video.uuid)}").obj()
-                vodId = d.o("livestream").s("vod_id")
-                detailSource = d.s("source") ?: d.s("playback_url")
-            }.onFailure { Log.w(TAG, "video detail failed: $it") }
-        }
-        vodId?.let { id -> streamPlayback(id)?.let { return it } }
-        detailSource?.takeIf { it.isNotBlank() }?.let { return it }
-        video.source?.takeIf { it.isNotBlank() }?.let { return it }
-        // Newer web API: find the video there, then its recording (or a minted playback URL).
+        // Kick's web API: find the video there, then its recording (or a minted playback URL).
         if (channelId > 0) {
             webVideoId(channelId, video)?.let { webId ->
                 webRecordingUrl(channelId, webId)?.let { return it }
                 streamPlayback(webId)?.let { return it }
             }
         }
+        // Older fields, in case Kick fills them again.
+        video.source?.takeIf { it.isNotBlank() }?.let { return it }
+        video.vodId?.let { id -> streamPlayback(id)?.let { return it } }
         throw ApiException(0, "Couldn't get a playback URL for this video")
     }
 
     /** The growing VOD of a stream that is live right now ("watch from start"). */
-    suspend fun liveDvrUrl(channel: Channel): String? {
-        channel.live?.vodId?.let { id -> streamPlayback(id)?.let { return it } }
+    /** A live VOD playlist, and whether it's the stream's permanent recording link. */
+    data class DvrLink(val url: String, val recording: Boolean)
+
+    /**
+     * The live stream's permanent recording (the web API lists it while still live, with the
+     * same link the finished VOD will have). Used first, so the end of the stream needs no switch.
+     */
+    private suspend fun liveRecordingUrl(channelId: Long): String? = runCatching {
+        val list = Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos").obj().a("data").objects()
+        val live = list.firstOrNull { it.b("is_live") == true }?.s("id") ?: return null
+        live.let { list.first { v -> v.s("id") == it }.s("recording_url")?.takeIf { u -> u.startsWith("http") } }
+            ?: webRecordingUrl(channelId, live)
+    }.onFailure { Log.w(TAG, "live recording lookup failed: $it") }.getOrNull()
+
+    suspend fun liveDvrUrl(channel: Channel, useRecording: Boolean = true): DvrLink? {
+        if (useRecording && channel.id > 0) liveRecordingUrl(channel.id)?.let { return DvrLink(it, true) }
+        channel.live?.vodId?.let { id -> streamPlayback(id)?.let { return DvrLink(it, false) } }
         val id = runCatching {
             Http.getJson("https://web.kick.com/api/v1/channels/${enc(channel.slug)}/livestream")
                 .obj().o("data").o("livestream").s("id")
         }.getOrNull() ?: return null
-        return streamPlayback(id)
+        return streamPlayback(id)?.let { DvrLink(it, false) }
     }
 
     // ---------- Browse ----------
