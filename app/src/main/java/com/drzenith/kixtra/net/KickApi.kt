@@ -28,10 +28,26 @@ object KickApi {
 
     // ---------- Channels ----------
 
+    /**
+     * Channel info from kick.com's channel endpoint (profile, chatroom, viewers, the plain live
+     * stream). If it says live, the web API confirms it and gives the stream's id (which is also
+     * its video's id); if the web API says the stream is over, it's treated as offline.
+     */
     suspend fun channel(slug: String): Channel {
         val o = Http.getJson("https://kick.com/api/v2/channels/${enc(slug.lowercase())}").obj()
             ?: throw ApiException(0, "Bad channel response")
-        return parseChannel(o, slug)
+        val ch = parseChannel(o, slug)
+        val live = ch.live ?: return ch
+        val web = runCatching { liveStream(ch.slug) }
+            .onFailure { Log.w(TAG, "web livestream failed: $it") }
+        return web.fold(
+            onSuccess = { s ->
+                if (s == null) ch.copy(live = null)
+                // The web API's thumbnail is the live picture (kick.com's channel one doesn't load).
+                else ch.copy(live = live.copy(id = s.id, thumbnail = s.thumbnail ?: live.thumbnail, startTime = s.startTime ?: live.startTime))
+            },
+            onFailure = { ch }, // web API unreachable: go by kick.com (no stream id)
+        )
     }
 
     private fun parseChannel(o: JsonObject, fallbackSlug: String): Channel {
@@ -39,14 +55,13 @@ object KickApi {
         val ls = o.o("livestream")
         val live = if (ls != null && ls.b("is_live") != false) {
             LiveInfo(
-                id = ls.l("id") ?: 0,
+                id = null,
                 title = ls.s("session_title") ?: "",
                 viewers = ls.l("viewer_count") ?: ls.l("viewers") ?: 0,
                 category = ls.a("categories").objects().firstOrNull().s("name") ?: ls.o("category").s("name"),
                 thumbnail = imageUrl(ls["thumbnail"]),
                 startTime = ls.s("start_time") ?: ls.s("created_at"),
                 playbackUrl = o.s("playback_url") ?: ls.s("playback_url"),
-                vodId = ls.s("vod_id"),
             )
         } else null
         return Channel(
@@ -59,116 +74,95 @@ object KickApi {
             verified = o.b("verified") ?: (o["verified"] is JsonObject),
             chatroomId = o.o("chatroom").l("id") ?: o.l("chatroom_id"),
             live = live,
-            lastLiveMs = o.a("previous_livestreams").objects().mapNotNull(::endTimeMs).maxOrNull(),
         )
     }
 
-    /** End (or start) time of a past stream object, in epoch ms. */
-    private fun endTimeMs(v: JsonObject): Long? {
-        val start = com.drzenith.kixtra.chat.parseKickTime(v.s("start_time") ?: v.s("created_at"))?.toEpochMilli()
-            ?: return null
-        val dur = v.l("duration") ?: 0
-        return start + dur
+    /** The channel's current stream on the web API (null = not live). */
+    data class LiveStream(val id: String, val startTime: String?, val thumbnail: String?)
+
+    suspend fun liveStream(slug: String): LiveStream? {
+        val ls = Http.getJson("https://web.kick.com/api/v1/channels/${enc(slug.lowercase())}/livestream")
+            .obj().o("data").o("livestream") ?: return null
+        return LiveStream(ls.s("id") ?: return null, ls.s("start_time"), imageUrl(ls["thumbnail"]))
     }
 
-    /** When a channel last went offline, from its newest VOD (for channels Kick gives no history for). */
-    suspend fun lastLiveFromVideos(slug: String): Long? = runCatching {
-        videos(slug).mapNotNull { v ->
-            com.drzenith.kixtra.chat.parseKickTime(v.startTime)?.toEpochMilli()?.plus(v.durationMs)
-        }.maxOrNull()
+    // ---------- Videos ----------
+    // web.kick.com lists a channel's videos (the last ~30 days, which is how long Kick keeps
+    // them), including the stream that's live right now, under one id per stream.
+
+    private fun parseVideo(v: JsonObject): Video? {
+        val id = v.s("id") ?: return null
+        return Video(
+            id = id,
+            title = v.s("title") ?: "Untitled",
+            durationMs = (v.l("duration") ?: 0) * 1000,
+            isLive = v.b("is_live") ?: false,
+            thumbnail = imageUrl(v["thumbnail"]),
+            startTime = v.s("start_time"),
+            viewers = v.l("viewer_count") ?: 0,
+            category = v.o("category").s("name"),
+        )
+    }
+
+    suspend fun videos(channelId: Long): List<Video> =
+        Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos").obj().a("data").objects()
+            .mapNotNull(::parseVideo)
+
+    /** One video, with its recording link (the list leaves that empty). */
+    private suspend fun videoDetail(channelId: Long, videoId: String): Pair<Video, String?>? {
+        val d = Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos/${enc(videoId)}").obj().o("data")
+            ?: return null
+        val video = parseVideo(d) ?: return null
+        return video to d.s("recording_url")?.takeIf { it.startsWith("http") }
+    }
+
+    /** When a channel last went offline: the end of its newest finished video. */
+    suspend fun lastLive(channelId: Long): Long? = runCatching {
+        Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos").obj().a("data").objects()
+            .filter { it.b("is_live") != true }
+            .mapNotNull { v ->
+                com.drzenith.kixtra.chat.parseKickTime(v.s("end_time"))?.toEpochMilli()
+                    ?: com.drzenith.kixtra.chat.parseKickTime(v.s("start_time"))?.toEpochMilli()?.plus((v.l("duration") ?: 0) * 1000)
+            }.maxOrNull()
     }.getOrNull()
 
-    suspend fun videos(slug: String): List<Video> {
-        val el = Http.getJson("https://kick.com/api/v2/channels/${enc(slug.lowercase())}/videos")
-        val list = el.arr() ?: el.obj().a("data")
-        return list.objects().map { v ->
-            val inner = v.o("video")
-            Video(
-                livestreamId = v.l("id") ?: 0,
-                uuid = inner.s("uuid") ?: v.s("uuid"),
-                vodId = v.s("vod_id"),
-                title = v.s("session_title") ?: inner.s("title") ?: v.s("title") ?: "Untitled",
-                durationMs = v.l("duration") ?: 0,
-                isLive = v.b("is_live") ?: false,
-                thumbnail = imageUrl(v["thumbnail"]) ?: imageUrl(inner?.get("thumbnail")),
-                startTime = v.s("start_time") ?: v.s("created_at"),
-                views = inner.l("views") ?: v.l("views") ?: v.l("viewer_count") ?: 0,
-                category = v.a("categories").objects().firstOrNull().s("name"),
-                source = v.s("source")?.takeIf { it.isNotBlank() },
-            )
+    /**
+     * Is this stream still live? Asks for the video itself (its is_live flag), else whether the
+     * channel's current stream is still this one. Null if Kick couldn't be reached.
+     */
+    suspend fun isLive(channel: Channel, videoId: String?): Boolean? {
+        if (videoId != null && channel.id > 0) {
+            runCatching { videoDetail(channel.id, videoId) }.getOrNull()?.let { return it.first.isLive }
         }
+        return runCatching { liveStream(channel.slug) }.fold(
+            onSuccess = { s -> s != null && (videoId == null || s.id == videoId) },
+            onFailure = { null },
+        )
     }
 
     // ---------- Playback ----------
 
-    /** POST /stream/{id}/playback: returns a fresh signed VOD (or live-DVR) playlist URL. */
-    private suspend fun streamPlayback(vodId: String): String? = runCatching {
-        Http.postJson("https://web.kick.com/api/v1/stream/${enc(vodId)}/playback", PLAYBACK_BODY)
+    /** POST /stream/{id}/playback: a freshly signed playlist for a video (how kick.com plays them). */
+    private suspend fun streamPlayback(videoId: String): String? = runCatching {
+        Http.postJson("https://web.kick.com/api/v1/stream/${enc(videoId)}/playback", PLAYBACK_BODY)
             .obj().o("playback_url").s("vod")
-    }.onFailure { Log.w(TAG, "stream playback failed for $vodId: $it") }.getOrNull()
+    }.onFailure { Log.w(TAG, "stream playback failed for $videoId: $it") }.getOrNull()
 
     /**
-     * The VOD's id on Kick's newer web API (what kick.com/<channel>/videos/<id> uses). Since
-     * late 2026 the old listing no longer gives a vod id or source, so we find the same stream
-     * in the web listing by start time (and length).
+     * A video's playlist. [permanent] = the stream's recording link: it grows while the stream is
+     * live and simply becomes the finished VOD when it ends. Otherwise it's a signed playlist
+     * that expires.
      */
-    private suspend fun webVideoId(channelId: Long, video: Video): String? = runCatching {
-        val start = com.drzenith.kixtra.chat.parseKickTime(video.startTime) ?: return null
-        val list = Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos").obj().a("data").objects()
-        list.mapNotNull { v ->
-            val id = v.s("id") ?: return@mapNotNull null
-            val t = com.drzenith.kixtra.chat.parseKickTime(v.s("start_time")) ?: return@mapNotNull null
-            val gap = kotlin.math.abs(t.toEpochMilli() - start.toEpochMilli())
-            val sameLength = video.durationMs > 0 && kotlin.math.abs((v.l("duration") ?: -1) * 1000 - video.durationMs) <= 2_000
-            Triple(id, gap, sameLength)
-        }.filter { it.second <= 5 * 60_000 || it.third }
-            .minByOrNull { if (it.third) it.second - 10 * 60_000 else it.second }?.first
-    }.onFailure { Log.w(TAG, "web video lookup failed: $it") }.getOrNull()
+    data class VideoLink(val url: String, val permanent: Boolean)
 
-    /** Playlist from the web API's video detail (its recording_url). */
-    private suspend fun webRecordingUrl(channelId: Long, webId: String): String? = runCatching {
-        Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos/${enc(webId)}")
-            .obj().o("data").s("recording_url")?.takeIf { it.startsWith("http") }
-    }.onFailure { Log.w(TAG, "web video detail failed: $it") }.getOrNull()
-
-    /** Resolves a playable m3u8 for a VOD, including VODs of streams that are still live. */
-    suspend fun vodUrl(video: Video, channelId: Long = 0): String {
-        // Kick's web API: find the video there, then its recording (or a minted playback URL).
+    suspend fun videoUrl(channelId: Long, videoId: String): VideoLink {
         if (channelId > 0) {
-            webVideoId(channelId, video)?.let { webId ->
-                webRecordingUrl(channelId, webId)?.let { return it }
-                streamPlayback(webId)?.let { return it }
-            }
+            runCatching { videoDetail(channelId, videoId) }
+                .onFailure { Log.w(TAG, "video detail failed: $it") }
+                .getOrNull()?.second?.let { return VideoLink(it, permanent = true) }
         }
-        // Older fields, in case Kick fills them again.
-        video.source?.takeIf { it.isNotBlank() }?.let { return it }
-        video.vodId?.let { id -> streamPlayback(id)?.let { return it } }
+        streamPlayback(videoId)?.let { return VideoLink(it, permanent = false) }
         throw ApiException(0, "Couldn't get a playback URL for this video")
-    }
-
-    /** The growing VOD of a stream that is live right now ("watch from start"). */
-    /** A live VOD playlist, and whether it's the stream's permanent recording link. */
-    data class DvrLink(val url: String, val recording: Boolean)
-
-    /**
-     * The live stream's permanent recording (the web API lists it while still live, with the
-     * same link the finished VOD will have). Used first, so the end of the stream needs no switch.
-     */
-    private suspend fun liveRecordingUrl(channelId: Long): String? = runCatching {
-        val list = Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos").obj().a("data").objects()
-        val live = list.firstOrNull { it.b("is_live") == true }?.s("id") ?: return null
-        live.let { list.first { v -> v.s("id") == it }.s("recording_url")?.takeIf { u -> u.startsWith("http") } }
-            ?: webRecordingUrl(channelId, live)
-    }.onFailure { Log.w(TAG, "live recording lookup failed: $it") }.getOrNull()
-
-    suspend fun liveDvrUrl(channel: Channel, useRecording: Boolean = true): DvrLink? {
-        if (useRecording && channel.id > 0) liveRecordingUrl(channel.id)?.let { return DvrLink(it, true) }
-        channel.live?.vodId?.let { id -> streamPlayback(id)?.let { return DvrLink(it, false) } }
-        val id = runCatching {
-            Http.getJson("https://web.kick.com/api/v1/channels/${enc(channel.slug)}/livestream")
-                .obj().o("data").o("livestream").s("id")
-        }.getOrNull() ?: return null
-        return streamPlayback(id)?.let { DvrLink(it, false) }
     }
 
     // ---------- Browse ----------
@@ -189,7 +183,7 @@ object KickApi {
             language = ls.s("language") ?: ls.s("lang_iso"),
             mature = ls.b("is_mature") ?: false,
             startTime = ls.s("start_time") ?: ls.s("started_at") ?: ls.s("created_at"),
-            livestreamId = ls.l("id") ?: 0,
+            streamId = ls.s("id"),
         )
     }
 
@@ -307,8 +301,8 @@ object KickApi {
             ?: throw ApiException(0, "Couldn't get this clip")
     }
 
-    /** Where a clip came from: the VOD (or still-growing live VOD) and the clip's position in it. */
-    data class ClipSource(val channel: Channel, val video: Video?, val offsetMs: Long, val dvr: Boolean)
+    /** Where a clip came from: the video (live or finished) and the clip's position in it. */
+    data class ClipSource(val channel: Channel, val video: Video, val offsetMs: Long)
 
     suspend fun clipSource(clip: Clip): ClipSource? {
         val d = runCatching {
@@ -319,35 +313,24 @@ object KickApi {
         val startedAt = com.drzenith.kixtra.chat.parseKickTime(d.s("started_at"))?.toEpochMilli()
         val videoId = d.o("video").s("id")
         val rawOffset = d.o("video").l("offset")
-        val vids = runCatching { videos(slug) }.getOrDefault(emptyList())
+        val vids = runCatching { videos(channel.id) }.getOrDefault(emptyList())
         fun startOf(v: Video) = com.drzenith.kixtra.chat.parseKickTime(v.startTime)?.toEpochMilli()
 
-        val byId = videoId?.let { id ->
-            vids.firstOrNull { it.uuid == id || it.vodId == id || it.livestreamId.toString() == id }
-        }
+        val byId = videoId?.let { id -> vids.firstOrNull { it.id == id } }
         val byTime = if (startedAt == null) null else vids.firstOrNull { v ->
             val s = startOf(v) ?: return@firstOrNull false
             startedAt >= s && (v.isLive || v.durationMs == 0L || startedAt <= s + v.durationMs)
         }
-        val video = byId ?: byTime
-        if (video != null) {
-            val start = startOf(video)
-            val offset = when {
-                byId != null && rawOffset != null ->
-                    // Kick reports seconds; guard against it ever switching to ms.
-                    if (video.durationMs > 0 && rawOffset * 1000 > video.durationMs + 60_000) rawOffset else rawOffset * 1000
-                startedAt != null && start != null -> startedAt - start
-                else -> 0L
-            }
-            return ClipSource(channel, video, offset.coerceAtLeast(0), dvr = false)
+        val video = byId ?: byTime ?: return null
+        val start = startOf(video)
+        val offset = when {
+            byId != null && rawOffset != null ->
+                // Kick reports seconds; guard against it ever switching to ms.
+                if (video.durationMs > 0 && rawOffset * 1000 > video.durationMs + 60_000) rawOffset else rawOffset * 1000
+            startedAt != null && start != null -> startedAt - start
+            else -> 0L
         }
-        // Clip from the stream that is live right now but not in the VOD list yet.
-        val live = channel.live
-        val liveStart = com.drzenith.kixtra.chat.parseKickTime(live?.startTime)?.toEpochMilli()
-        if (live != null && startedAt != null && liveStart != null && startedAt >= liveStart) {
-            return ClipSource(channel, null, startedAt - liveStart, dvr = true)
-        }
-        return null
+        return ClipSource(channel, video, offset.coerceAtLeast(0))
     }
 
     // ---------- Search ----------

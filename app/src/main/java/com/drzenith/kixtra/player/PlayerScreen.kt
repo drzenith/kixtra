@@ -914,8 +914,8 @@ private fun InfoBar(actions: Actions) {
             }
             Spacer(Modifier.width(8.dp))
             when {
-                p is Playable.Live || (p is Playable.Vod && p.dvr) -> Badge(liveBadge, LiveRed)
-                p is Playable.Vod && p.video.isLive -> Badge("LIVE VOD", AccentCyan, Color(0xFF032B33))
+                p is Playable.Live || (p is Playable.Vod && p.growing && ch.live != null) -> Badge(liveBadge, LiveRed)
+                p is Playable.Vod && p.growing -> Badge("LIVE VOD", AccentCyan, Color(0xFF032B33))
                 p is Playable.ClipItem -> Badge("CLIP", Color(0xFF3A3D41))
             }
         }

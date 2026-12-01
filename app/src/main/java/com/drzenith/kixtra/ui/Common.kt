@@ -195,8 +195,8 @@ fun rememberTicker(periodMs: Long = 30_000): Long {
 fun StreamCard(item: StreamItem, onClick: () -> Unit, onChannel: () -> Unit) {
     val now = rememberTicker()
     // How far into this stream you are, if you've watched part of it (it keeps growing).
-    val progress = remember(item.livestreamId, item.startTime, now) {
-        val saved = if (item.livestreamId > 0) App.instance.store.position("ls_${item.livestreamId}") else 0L
+    val progress = remember(item.streamId, item.startTime, now) {
+        val saved = item.streamId?.let { App.instance.store.position(it) } ?: 0L
         val started = parseKickTime(item.startTime)?.toEpochMilli()
         if (saved <= 0 || started == null || now <= started) null
         else (saved.toFloat() / (now - started)).coerceIn(0f, 1f)
@@ -264,7 +264,7 @@ fun VideoCard(video: Video, progressMs: Long, onClick: () -> Unit) {
             video.category?.let { Text(it, color = AccentCyan, fontSize = 12.sp) }
             Text(
                 listOfNotNull(
-                    if (video.views > 0) "${compact(video.views)} views" else null,
+                    if (video.viewers > 0) "${compact(video.viewers)} viewers" else null,
                     ago(video.startTime).ifBlank { null },
                 ).joinToString(" • "),
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,

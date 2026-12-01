@@ -219,15 +219,15 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** kick.com/{channel} and kick.com/{channel}/videos/{uuid} links. */
+    /** kick.com/{channel} and kick.com/{channel}/videos/{id} links. */
     private fun handleIntent(intent: Intent?) {
         val uri = intent?.data ?: return
         val parts = uri.pathSegments ?: return
         if (parts.isEmpty()) return
         val slug = parts[0]
         if (slug in setOf("categories", "category", "search", "browse", "following")) return
-        val uuid = if (parts.size >= 3 && parts[1] == "videos") parts[2] else null
-        nav.push(Screen.ChannelPage(slug, uuid))
+        val videoId = if (parts.size >= 3 && parts[1] == "videos") parts[2] else null
+        nav.push(Screen.ChannelPage(slug, videoId))
     }
 
     private fun shouldEnterPip(): Boolean =

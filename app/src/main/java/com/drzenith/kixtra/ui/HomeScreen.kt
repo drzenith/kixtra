@@ -141,7 +141,7 @@ private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store): Lis
                 store.saveLastLive(f.slug, now)
                 ch.copy(lastLiveMs = now)
             } else {
-                val fromApi = ch.lastLiveMs ?: if (ch.id != 0L) KickApi.lastLiveFromVideos(f.slug) else null
+                val fromApi = if (ch.id != 0L) KickApi.lastLive(ch.id) else null
                 fromApi?.let { store.saveLastLive(f.slug, it) }
                 ch.copy(lastLiveMs = listOfNotNull(fromApi, store.lastLive(f.slug)).maxOrNull())
             }
@@ -158,7 +158,6 @@ private fun refreshFollows(state: Screen.Home, follows: List<FollowedChannel>, s
             val channels = fetchFollows(follows, store)
             state.follows.data = channels
             state.followsLoadedAt = System.currentTimeMillis()
-            loadFollowThumbs(state, channels.filter { it.live != null })
         } catch (e: Exception) {
             state.follows.error = e.message
         } finally {
@@ -166,40 +165,6 @@ private fun refreshFollows(state: Screen.Home, follows: List<FollowedChannel>, s
             state.followsVisibleRefresh = false
         }
     }
-}
-
-/**
- * Live follows' thumbnails come from the same source as the Live tab (its stream list), since the
- * channel endpoint's thumbnails don't load. Channels not in the top of that list are looked up via
- * search, which returns streams in the same format.
- */
-private suspend fun loadFollowThumbs(state: Screen.Home, live: List<Channel>) {
-    if (live.isEmpty()) return
-    val wanted = live.map { it.slug.lowercase() }.toMutableSet()
-    val found = HashMap<String, String>()
-    var cursor: String? = null
-    for (page in 0 until 2) {
-        val p = runCatching { KickApi.liveStreams(cursor) }.getOrNull() ?: break
-        p.items.forEach { s ->
-            val key = s.slug.lowercase()
-            if (key in wanted && s.thumbnail != null) found[key] = s.thumbnail
-        }
-        wanted.removeAll(found.keys)
-        cursor = p.next ?: break
-        if (wanted.isEmpty()) break
-    }
-    if (wanted.isNotEmpty()) {
-        coroutineScope {
-            live.filter { it.slug.lowercase() in wanted }.map { ch ->
-                async {
-                    runCatching { KickApi.search(ch.username) }.getOrNull()?.streams
-                        ?.firstOrNull { it.slug.equals(ch.slug, true) }?.thumbnail
-                        ?.let { ch.slug.lowercase() to it }
-                }
-            }.awaitAll().filterNotNull().forEach { (k, v) -> found[k] = v }
-        }
-    }
-    state.followThumbs.putAll(found)
 }
 
 /** Followed channels split into live (most viewers first) and offline (most recently live first). */
@@ -211,12 +176,6 @@ private fun splitFollows(state: Screen.Home, follows: List<FollowedChannel>): Pa
         .sortedWith(compareByDescending<Channel> { it.lastLiveMs ?: 0L }.thenBy { it.username.lowercase() })
     return live to offline
 }
-
-/** Prefer the Live tab's thumbnail for a channel (those load reliably), else the channel's own. */
-private fun thumbFor(state: Screen.Home, slug: String, fallback: String?): String? =
-    state.followThumbs[slug.lowercase()]
-        ?: state.streams.items.firstOrNull { it.slug.equals(slug, true) }?.thumbnail
-        ?: fallback
 
 /** Full-width grid item (headers, footers, messages). */
 fun LazyGridScope.full(key: String? = null, content: @Composable () -> Unit) =
@@ -250,7 +209,7 @@ private fun FollowingTab(state: Screen.Home, follows: List<FollowedChannel>, act
         items(live, key = { "live_" + it.slug }) { ch ->
             val l = ch.live!!
             StreamCard(
-                item = StreamItem(ch.slug, ch.username, l.title, l.viewers, l.category, thumbFor(state, ch.slug, l.thumbnail), ch.avatar, startTime = l.startTime, livestreamId = l.id),
+                item = StreamItem(ch.slug, ch.username, l.title, l.viewers, l.category, l.thumbnail, ch.avatar, startTime = l.startTime, streamId = l.id),
                 onClick = { actions.playLive(ch) },
                 onChannel = { actions.openChannel(ch.slug) },
             )
@@ -310,7 +269,7 @@ private fun LiveTab(state: Screen.Home, actions: Actions, scope: CoroutineScope)
                         val l = ch.live!!
                         Column(Modifier.width(280.dp)) {
                             StreamCard(
-                                item = StreamItem(ch.slug, ch.username, l.title, l.viewers, l.category, thumbFor(state, ch.slug, l.thumbnail), ch.avatar, startTime = l.startTime, livestreamId = l.id),
+                                item = StreamItem(ch.slug, ch.username, l.title, l.viewers, l.category, l.thumbnail, ch.avatar, startTime = l.startTime, streamId = l.id),
                                 onClick = { actions.playLive(ch) },
                                 onChannel = { actions.openChannel(ch.slug) },
                             )

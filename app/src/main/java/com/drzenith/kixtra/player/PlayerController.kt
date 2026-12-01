@@ -26,7 +26,6 @@ import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
-import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
 import androidx.media3.exoplayer.upstream.ParsingLoadable
 import android.graphics.Bitmap
 import android.view.TextureView
@@ -63,17 +62,17 @@ sealed class Playable {
     data class Live(override val channel: Channel) : Playable()
 
     /**
-     * A VOD. [dvr] = the VOD of the stream that is live right now. [startAtLive] = open it at the
-     * live point (how live channels are watched), rather than at a saved position.
+     * A stream's video: a finished VOD, or the growing recording of a stream that's live right
+     * now. [startAtLive] = open it at the live point (how live channels are watched), rather than
+     * at a saved position.
      */
     data class Vod(
         override val channel: Channel,
         val video: Video,
-        val dvr: Boolean = false,
         val startAtLive: Boolean = false,
     ) : Playable() {
         /** Still being recorded: the playlist keeps growing. */
-        val growing: Boolean get() = dvr || video.isLive
+        val growing: Boolean get() = video.isLive
     }
 
     data class ClipItem(override val channel: Channel, val clip: Clip) : Playable()
@@ -116,20 +115,15 @@ class PlayerController(private val context: Context, private val store: Store) {
         .build()
 
     /**
-     * Kick serves the VOD of a still-running stream as a playlist marked "finished". Stripping
-     * that marker makes ExoPlayer treat it as a growing (EVENT) playlist: it re-checks it in the
-     * background and new parts are appended without interrupting playback.
+     * While a stream is live, its playlist is treated as growing (EVENT) even if Kick marks it
+     * finished: ExoPlayer re-checks it in the background and appends new parts without
+     * interrupting playback. Turned off when the stream ends, so the playlist's end marker gets
+     * through and the same video carries on as a normal VOD.
      */
     @Volatile private var stripEndList = false
 
-    /** Set if Kick's playlist didn't grow when re-checked; we then fall back to reloading it. */
-    private var snapshotMode = false
-    /** The live VOD is playing from the stream's permanent recording link (see liveDvrUrl). */
-    @Volatile private var onRecording = false
-    /** The recording link didn't grow for this playable: use the playback link instead. */
-    private var recordingFailed = false
-    /** Test build: which playable we've already announced the live VOD source for. */
-    private var sourceNoticeFor: Playable? = null
+    /** Playing the stream's recording link (permanent: live and after the stream ends). */
+    private var permanentLink = false
 
     private val hlsFactory = HlsMediaSource.Factory(DefaultDataSource.Factory(context))
         .setPlaylistParserFactory(GrowingPlaylistParserFactory { stripEndList })
@@ -339,10 +333,9 @@ class PlayerController(private val context: Context, private val store: Store) {
                     player.prepare()
                     return
                 }
-                // A live VOD whose stream just ended: Kick retires the recording's playlist, so
-                // continue in the finished VOD instead of reloading the dead one.
-                // Same for the plain live stream. Kick's API can say "live" for a little while
-                // after the stream stops, so a dead playlist (HTTP error) is re-checked a few times.
+                // While watching a stream, an error may mean it has ended. Kick's API can say "live"
+                // for a little while after the stream stops, so a dead playlist (HTTP error) is
+                // re-checked a few times.
                 if ((p is Playable.Vod && p.growing) || p is Playable.Live) {
                     if (endJob?.isActive == true) return
                     val httpError = e.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
@@ -361,49 +354,29 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 
     private fun handleError(e: PlaybackException, p: Playable?) {
-                // Kick's playlist didn't grow when re-checked: fall back to reloading fresh copies.
-                val stuck = generateSequence(e as Throwable) { it.cause }
-                    .any { it is HlsPlaylistTracker.PlaylistStuckException }
-                // On the recording link: fall back to the playback link (which grows) first.
-                if (stuck && p is Playable.Vod && p.growing && onRecording && !recordingFailed) {
-                    Log.i(tag, "Recording link did not grow; switching to the playback link")
-                    recordingFailed = true
-                    notice.value = "Test: recording link didn't update, using playback link"
-                    reload(keepPosition = true)
-                    return
-                }
-                if (stuck && p is Playable.Vod && p.growing && !snapshotMode) {
-                    Log.i(tag, "Live VOD playlist did not grow; switching to reload mode")
-                    snapshotMode = true
-                    reload(keepPosition = true)
-                    return
-                }
-                // Signed playlist URLs expire; for VODs try once more with a fresh URL.
-                if (p != null && System.currentTimeMillis() - lastRefreshAt > 20_000) {
-                    reload(keepPosition = true)
-                } else {
-                    error.value = "Playback error: ${e.errorCodeName}"
-                }
+        // Signed playlist URLs expire: try once more with a fresh one.
+        if (p != null && System.currentTimeMillis() - lastRefreshAt > 20_000) {
+            reload(keepPosition = true)
+        } else {
+            error.value = "Playback error: ${e.errorCodeName}"
+        }
     }
 
-    // ---------- Live VOD -> finished VOD ----------
-    // When a stream ends, Kick retires the live recording's playlist (its parts stop loading,
-    // even the ones you haven't reached yet) and publishes the finished VOD separately. So once
-    // the stream is over we move to the finished VOD at the same spot.
+    // ---------- When the stream ends ----------
+    // A stream's recording link is also its finished VOD's link. Watching from behind, the video
+    // just carries on as a VOD; at the live point there's nothing left, so we say it's over.
 
     private var endJob: Job? = null
 
-    /** Is the stream being watched over? (Offline, or live again with a new stream.) */
+    /** Is the stream being watched over? (Kick says its video is no longer live.) */
     private suspend fun streamEnded(p: Playable): Boolean {
         if (stopSeenFor == p.channel.id) return true
         val id = when (p) {
-            is Playable.Vod -> p.video.livestreamId
-            is Playable.Live -> p.channel.live?.id ?: 0L
+            is Playable.Vod -> p.video.id
+            is Playable.Live -> p.channel.live?.id
             else -> return false
         }
-        val ch = runCatching { KickApi.channel(p.channel.slug) }.getOrNull() ?: return false
-        val live = ch.live ?: return true
-        return id > 0 && live.id != id
+        return KickApi.isLive(p.channel, id) == false
     }
 
     /** Re-checks for ~15s (Kick's API lags the stream stopping). */
@@ -438,34 +411,43 @@ class PlayerController(private val context: Context, private val store: Store) {
     private suspend fun onStreamOver(p: Playable) {
         if (current.value != p || ended.value != null) return
         if (p is Playable.Vod && !nearLive(p)) {
-            if (onRecording) {
-                // Same link as the finished VOD: just let the playlist end (it gains its end
-                // marker on the next refresh) and keep playing.
-                if (stripEndList) {
-                    Log.i(tag, "stream ended; recording link becomes the finished VOD")
-                    stripEndList = false
-                    notice.value = "Stream ended, the VOD continues"
-                    if (player.playerError != null) player.prepare()
-                }
-                return
-            }
-            switchToFinishedVod(p)
+            finishStream(p)
             return
         }
         if (followRaid(p)) return
-        Log.i(tag, "live stream ended")
+        Log.i(tag, "stream ended")
         saveProgress()
         refreshJob?.cancel()
         releasePreview()
         player.stop()
         loading.value = false
         error.value = null
-        ended.value = null
         notice.value = null
-        ended.value = "Live stream ended"
+        ended.value = "Stream ended"
         // A raid announced just after the stream stopped still gets followed.
         delay(20_000)
         if (current.value == p) followRaid(p)
+    }
+
+    /**
+     * Watching from behind when the stream ended: the same video carries on as the finished VOD
+     * (no longer live: no LIVE / Go live, channel shown offline), without reloading.
+     */
+    private fun finishStream(p: Playable.Vod) {
+        Log.i(tag, "stream ended; continuing as a VOD")
+        val done = p.copy(channel = p.channel.copy(live = null), video = p.video.copy(isLive = false), startAtLive = false)
+        current.value = done
+        if (chatKey == p) chatKey = done // same video: keep its chat replay running
+        atLive.value = false
+        notice.value = "Stream ended"
+        if (permanentLink) {
+            // The recording link gains its end marker on its next refresh.
+            stripEndList = false
+            if (player.playerError != null) player.prepare()
+        } else {
+            // A signed playlist stops working with the stream: switch to the VOD's link.
+            reload(keepPosition = true)
+        }
     }
 
     /** Follows a recent raid from [p]'s channel into the raided stream, if that's on. */
@@ -481,23 +463,19 @@ class PlayerController(private val context: Context, private val store: Store) {
         return true
     }
 
-    /** Opens the finished VOD of a stream that just ended (from the "ended" screen). */
+    /** Opens the VOD of a stream that just ended, from the start (the "Stream ended" screen). */
     fun watchEndedVod() {
         val p = current.value ?: return
-        val lsId = (p as? Playable.Vod)?.video?.livestreamId ?: p.channel.live?.id ?: 0L
-        val pos = if (p is Playable.Vod) player.currentPosition.coerceAtLeast(0) else 0L
-        scope.launch {
-            loading.value = true
-            val vod = runCatching { KickApi.videos(p.channel.slug) }.getOrNull()
-                ?.let { list -> list.firstOrNull { it.livestreamId == lsId && !it.isLive } ?: list.firstOrNull { !it.isLive } }
-            loading.value = false
-            if (current.value != p) return@launch
-            if (vod == null) {
-                notice.value = "Kick hasn't published the VOD yet, try again in a minute"
-                return@launch
-            }
-            play(Playable.Vod(p.channel.copy(live = null), vod), startAtMs = pos)
+        val video = when (p) {
+            is Playable.Vod -> p.video
+            is Playable.Live -> p.channel.liveVideo()
+            else -> null
         }
+        if (video == null) {
+            notice.value = "Couldn't find this stream's video"
+            return
+        }
+        play(Playable.Vod(p.channel.copy(live = null), video.copy(isLive = false)), startAtMs = 0L)
     }
 
     /** Keeps a stream-events socket open for the live channel being watched. */
@@ -517,12 +495,11 @@ class PlayerController(private val context: Context, private val store: Store) {
                 scope.launch {
                     stopSeenFor = want.channel.id
                     // At the live point only a few seconds are left: say it's over (or follow the
-                    // raid). Watching from behind, the periodic check moves you to the VOD.
+                    // raid). From behind, carry on as a VOD.
                     val cur = current.value ?: return@launch
-                    if (cur.channel.id == want.channel.id && nearLive(cur)) {
-                        delay(3_000) // the raid notice usually arrives around the same time
-                        onStreamOver(cur)
-                    }
+                    if (cur.channel.id != want.channel.id) return@launch
+                    if (nearLive(cur)) delay(3_000) // the raid notice usually arrives around the same time
+                    onStreamOver(cur)
                 }
             },
             onRaid = { slug ->
@@ -533,29 +510,6 @@ class PlayerController(private val context: Context, private val store: Store) {
                 }
             },
         ).also { it.start() }
-    }
-
-    /** Waits (up to ~10 min) for Kick to list the finished VOD, then continues in it. */
-    private suspend fun switchToFinishedVod(p: Playable.Vod) {
-        Log.i(tag, "Stream ended; looking for the finished VOD")
-        repeat(20) { attempt ->
-            if (current.value != p) return
-            val ch = runCatching { KickApi.channel(p.channel.slug) }.getOrNull()
-            val vod = runCatching { KickApi.videos(p.channel.slug) }.getOrNull()
-                ?.firstOrNull { it.livestreamId == p.video.livestreamId && !it.isLive }
-            if (ch != null && vod != null) {
-                if (current.value != p) return
-                val pos = player.currentPosition.coerceAtLeast(0)
-                val wasPlaying = player.playWhenReady
-                notice.value = "Stream ended, continuing in the VOD"
-                play(Playable.Vod(ch.copy(live = null), vod), startAtMs = pos)
-                if (!wasPlaying) player.pause()
-                return
-            }
-            if (attempt == 0) notice.value = "Stream ended, waiting for Kick to publish the VOD…"
-            delay(30_000)
-        }
-        if (current.value == p) error.value = "The stream ended and Kick hasn't published its VOD yet"
     }
 
     private fun initLoops() {
@@ -653,17 +607,17 @@ class PlayerController(private val context: Context, private val store: Store) {
      * live stream instead.
      */
     fun playChannel(ch: Channel) {
-        val dvr = if (store.rewindableLive) ch.liveVideo() else null
-        if (dvr == null) {
+        val video = if (store.rewindableLive) ch.liveVideo() else null
+        if (video == null) {
             play(Playable.Live(ch))
             return
         }
         // Watched this stream before? Pick up where you left off, unless you were at LIVE then.
-        val saved = store.positionFor(dvr)
-        if (saved > 0 && !store.wasLive(dvr.progressKey)) {
-            play(Playable.Vod(ch, dvr, dvr = true), startAtMs = saved)
+        val saved = store.positionFor(video)
+        if (saved > 0 && !store.wasLive(video.id)) {
+            play(Playable.Vod(ch, video), startAtMs = saved)
         } else {
-            play(Playable.Vod(ch, dvr, dvr = true, startAtLive = true))
+            play(Playable.Vod(ch, video, startAtLive = true))
         }
     }
 
@@ -689,10 +643,6 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 
     fun play(p: Playable, startAtMs: Long? = null) {
-        if (p != current.value) {
-            snapshotMode = false
-            recordingFailed = false
-        }
         atLive.value = false
         saveProgress()
         current.value = p
@@ -717,21 +667,11 @@ class PlayerController(private val context: Context, private val store: Store) {
         resolveJob = scope.launch {
             try {
                 val src = KickApi.clipSource(clip)
-                when {
-                    src == null -> {
-                        error.value = "Couldn't find the VOD this clip is from (it may have been deleted)"
-                        loading.value = false
-                    }
-                    src.dvr -> {
-                        val v = src.channel.liveVideo()
-                        if (v == null) {
-                            error.value = "Couldn't find the VOD this clip is from"
-                            loading.value = false
-                        } else {
-                            play(Playable.Vod(src.channel, v, dvr = true), src.offsetMs)
-                        }
-                    }
-                    else -> play(Playable.Vod(src.channel, src.video!!), src.offsetMs)
+                if (src == null) {
+                    error.value = "Couldn't find the VOD this clip is from (it may have been deleted)"
+                    loading.value = false
+                } else {
+                    play(Playable.Vod(src.channel, src.video), src.offsetMs)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -750,14 +690,14 @@ class PlayerController(private val context: Context, private val store: Store) {
         loadJob = scope.launch {
             try {
                 var p = p
-                var dvrUrl: KickApi.DvrLink? = null
+                var link: KickApi.VideoLink? = null
                 val url: String
                 val metaTitle: String
-                // Live channel opened at its live point: if Kick has no VOD for it yet, play the
-                // plain live stream instead.
-                if (p is Playable.Vod && p.dvr && p.startAtLive) {
-                    dvrUrl = KickApi.liveDvrUrl(p.channel, useRecording = !recordingFailed)
-                    if (dvrUrl == null && p.channel.live?.playbackUrl != null) {
+                // Live channel opened at its live point: if Kick has no video for it yet, play
+                // the plain live stream instead.
+                if (p is Playable.Vod && p.growing && p.startAtLive) {
+                    link = runCatching { KickApi.videoUrl(p.channel.id, p.video.id) }.getOrNull()
+                    if (link == null && p.channel.live?.playbackUrl != null) {
                         p = Playable.Live(p.channel)
                         current.value = p
                         syncChat()
@@ -771,20 +711,9 @@ class PlayerController(private val context: Context, private val store: Store) {
                         metaTitle = p.channel.live?.title ?: p.channel.username
                     }
                     is Playable.Vod -> {
-                        url = if (p.dvr) {
-                            val link = (dvrUrl ?: KickApi.liveDvrUrl(p.channel, useRecording = !recordingFailed))
-                                ?: throw IllegalStateException("This stream has no VOD yet")
-                            onRecording = link.recording
-                            Log.i(tag, "live VOD via ${if (link.recording) "recording" else "playback"} link: ${link.url}")
-                            if (sourceNoticeFor != p) {
-                                sourceNoticeFor = p
-                                notice.value = if (link.recording) "Test: live VOD via recording link" else "Test: live VOD via playback link"
-                            }
-                            link.url
-                        } else {
-                            onRecording = false
-                            KickApi.vodUrl(p.video, p.channel.id)
-                        }
+                        val l = link ?: KickApi.videoUrl(p.channel.id, p.video.id)
+                        permanentLink = l.permanent
+                        url = l.url
                         metaTitle = p.video.title
                     }
                     is Playable.ClipItem -> {
@@ -805,7 +734,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                     .setMediaMetadata(meta)
                 // Clips can be plain MP4; everything else is HLS.
                 if (p !is Playable.ClipItem || url.contains(".m3u8")) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                stripEndList = p is Playable.Vod && p.growing && !snapshotMode
+                stripEndList = p is Playable.Vod && p.growing
                 fun source(item: MediaItem) = if (currentIsHls) hlsFactory.createMediaSource(item) else null
                 if (p is Playable.ClipItem) {
                     val item = builder.build()
@@ -866,16 +795,14 @@ class PlayerController(private val context: Context, private val store: Store) {
         return if (dur > 0 && saved > dur - 15_000) 0L else saved
     }
 
-    private fun progressKey(p: Playable.Vod) = p.video.progressKey
-
     fun saveProgress() {
         val p = current.value as? Playable.Vod ?: return
         if (player.mediaItemCount == 0) return
-        store.savePosition(progressKey(p), player.currentPosition.coerceAtLeast(0))
-        if (p.growing) store.saveWasLive(progressKey(p), atLive.value)
+        store.savePosition(p.video.id, player.currentPosition.coerceAtLeast(0))
+        if (p.growing) store.saveWasLive(p.video.id, atLive.value)
     }
 
-    /** Re-resolves the playlist URL and continues where we were (expired URLs, snapshot playlists). */
+    /** Re-resolves the playlist URL and continues where we were (e.g. an expired signed URL). */
     fun reload(keepPosition: Boolean) {
         val p = current.value ?: return
         val pos = if (keepPosition && p is Playable.Vod) player.currentPosition else null
@@ -887,15 +814,11 @@ class PlayerController(private val context: Context, private val store: Store) {
     private fun onEnded() {
         val p = current.value as? Playable.Vod ?: return
         if (!p.growing) return
-        // A growing playlist never "ends" while live; this is only reached in reload mode
-        // (or once the stream is over).
-        // If Kick handed us a fixed snapshot of a VOD that is still growing, fetch the newer
-        // playlist and carry on from the same spot.
+        // A growing playlist only ends if the stream is over (or Kick sent a stale copy).
         refreshJob?.cancel()
         refreshJob = scope.launch {
             val wait = 15_000 - (System.currentTimeMillis() - lastRefreshAt)
             if (wait > 0) delay(wait)
-            // Stream over? Then continue in (or finish on) the published VOD.
             if (streamEnded(p)) onStreamOver(p) else reload(keepPosition = true)
         }
     }

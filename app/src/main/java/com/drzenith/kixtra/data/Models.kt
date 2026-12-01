@@ -10,19 +10,20 @@ data class Channel(
     val verified: Boolean,
     val chatroomId: Long?,
     val live: LiveInfo?,
-    /** When the channel was last live (epoch ms), if Kick tells us. */
+    /** When the channel was last live (epoch ms); filled in by the Following list. */
     val lastLiveMs: Long? = null,
 )
 
 data class LiveInfo(
-    val id: Long,
+    /** Kick's id for this stream, which is also its video's id (live and after it ends). */
+    val id: String?,
     val title: String,
     val viewers: Long,
     val category: String?,
     val thumbnail: String?,
     val startTime: String?,
+    /** The plain (low-latency) live stream. */
     val playbackUrl: String?,
-    val vodId: String?,
 )
 
 /** A live stream in a list (browse, search, category). */
@@ -38,8 +39,8 @@ data class StreamItem(
     val mature: Boolean = false,
     /** When the stream started (for the uptime badge). */
     val startTime: String? = null,
-    /** The livestream's id (links it to your saved spot in its VOD). */
-    val livestreamId: Long = 0,
+    /** The stream's (= its video's) id: links it to your saved spot in it. */
+    val streamId: String? = null,
 )
 
 data class Clip(
@@ -79,46 +80,36 @@ data class SearchResults(
     val categories: List<Category>,
 )
 
+/**
+ * A stream's video: the growing recording while it's live ([isLive]), the VOD afterwards. Kick
+ * uses one id for both, so a resume spot carries over from live to VOD.
+ */
 data class Video(
-    val livestreamId: Long,
-    val uuid: String?,
-    val vodId: String?,
+    val id: String,
     val title: String,
     val durationMs: Long,
     val isLive: Boolean,
     val thumbnail: String?,
     val startTime: String?,
-    val views: Long,
+    /** The stream's viewer count (Kick's videos list gives this, not VOD views). */
+    val viewers: Long,
     val category: String?,
-    val source: String?,
-) {
-    /** Stable key for list items. */
-    val key: String get() = uuid ?: vodId ?: livestreamId.toString()
-
-    /**
-     * Key for resume positions: the stream (livestream id), so watching it live and watching its
-     * VOD later share the same saved spot.
-     */
-    val progressKey: String get() = if (livestreamId > 0) "ls_$livestreamId" else key
-}
+)
 
 data class Page<T>(val items: List<T>, val next: String?)
 
-/** The (still growing) VOD of the stream this channel is live with right now, if any. */
+/** The (still growing) video of the stream this channel is live with right now, if known. */
 fun Channel.liveVideo(): Video? {
     val l = live ?: return null
     return Video(
-        livestreamId = l.id,
-        uuid = null,
-        vodId = l.vodId,
+        id = l.id ?: return null,
         title = l.title,
         durationMs = 0,
         isLive = true,
         thumbnail = l.thumbnail,
         startTime = l.startTime,
-        views = 0,
+        viewers = l.viewers,
         category = l.category,
-        source = null,
     )
 }
 

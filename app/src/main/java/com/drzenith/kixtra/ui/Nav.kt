@@ -5,7 +5,6 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.drzenith.kixtra.App
@@ -127,8 +126,6 @@ sealed class Screen {
         var followsLoadedAt = 0L
         /** Show the refresh spinner for this follows refresh (data was stale, e.g. after returning). */
         var followsVisibleRefresh by mutableStateOf(false)
-        /** Live thumbnails for followed channels, from the same source as the Live tab. */
-        val followThumbs = mutableStateMapOf<String, String>()
         val streams = streamPaged()
         val streamFilters = StreamFilters()
         val categories = Paged<Category> { it.slug }
@@ -151,7 +148,7 @@ sealed class Screen {
         val list = LazyListState()
     }
 
-    class ChannelPage(val slug: String, val autoPlayUuid: String? = null) : Screen() {
+    class ChannelPage(val slug: String, val autoPlayVideoId: String? = null) : Screen() {
         val channel = Loadable<Channel>()
         val videos = Loadable<List<Video>>()
         var tab by mutableIntStateOf(0)

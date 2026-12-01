@@ -42,20 +42,22 @@ import kotlinx.coroutines.launch
 private fun loadChannel(state: Screen.ChannelPage, scope: CoroutineScope) {
     state.channel.loading = true
     state.channel.error = null
-    scope.launch {
-        try {
-            state.channel.data = KickApi.channel(state.slug)
-        } catch (e: Exception) {
-            state.channel.error = e.message ?: "Couldn't load channel"
-        } finally {
-            state.channel.loading = false
-        }
-    }
     state.videos.loading = true
     state.videos.error = null
     scope.launch {
+        // Videos are listed by channel id, so the channel comes first.
+        val ch = try {
+            KickApi.channel(state.slug).also { state.channel.data = it }
+        } catch (e: Exception) {
+            state.channel.error = e.message ?: "Couldn't load channel"
+            state.videos.loading = false
+            null
+        } finally {
+            state.channel.loading = false
+        }
+        if (ch == null) return@launch
         try {
-            state.videos.data = KickApi.videos(state.slug)
+            state.videos.data = KickApi.videos(ch.id)
         } catch (e: Exception) {
             state.videos.error = e.message ?: "Couldn't load videos"
         } finally {
@@ -80,9 +82,9 @@ fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
 
     // Deep link to a specific VOD: play it once both channel and videos are in.
     LaunchedEffect(ch, videos) {
-        val uuid = state.autoPlayUuid
-        if (uuid != null && !state.autoPlayed && ch != null && videos != null) {
-            videos.firstOrNull { it.uuid == uuid }?.let {
+        val id = state.autoPlayVideoId
+        if (id != null && !state.autoPlayed && ch != null && videos != null) {
+            videos.firstOrNull { it.id == id }?.let {
                 state.autoPlayed = true
                 actions.playVod(ch, it)
             }
@@ -108,11 +110,10 @@ fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
                         StreamCard(
                             StreamItem(
                                 ch.slug, ch.username, live.title, live.viewers, live.category,
-                                // Prefer the Live-tab-style thumbnail if Home already has one.
-                                (actions.nav.stack.firstOrNull() as? Screen.Home)?.followThumbs?.get(ch.slug.lowercase()) ?: live.thumbnail,
+                                live.thumbnail,
                                 ch.avatar,
                                 startTime = live.startTime,
-                                livestreamId = live.id,
+                                streamId = live.id,
                             ),
                             onClick = { actions.playLive(ch) },
                             onChannel = {},
@@ -133,7 +134,7 @@ fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
             if (state.tab == 0) {
                 when {
                     videos != null && videos.isEmpty() -> full { EmptyBox("No videos") }
-                    videos != null -> itemsIndexed(videos, key = { i, v -> "v_${v.key}_$i" }) { _, v ->
+                    videos != null -> itemsIndexed(videos, key = { i, v -> "v_${v.id}_$i" }) { _, v ->
                         VideoCard(v, actions.store.positionFor(v)) {
                             actions.playVod(ch, v)
                         }

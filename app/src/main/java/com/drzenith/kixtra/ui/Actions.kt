@@ -84,7 +84,7 @@ class Actions(val nav: Navigator, val player: PlayerController, val store: Store
 
     /** Start the growing VOD of the current live stream from the beginning. */
     fun watchFromStart(channel: Channel) {
-        player.play(Playable.Vod(channel, channel.liveVideo() ?: return, dvr = true), startAtMs = 0L)
+        player.play(Playable.Vod(channel, channel.liveVideo() ?: return), startAtMs = 0L)
         showPlayer()
     }
 
