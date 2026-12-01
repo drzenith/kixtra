@@ -41,6 +41,7 @@ import com.drzenith.kixtra.data.liveVideo
 import com.drzenith.kixtra.net.KickApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -88,6 +89,11 @@ data class Quality(val label: String, val height: Int, val fps: Int, val group: 
  * so playback carries on when the app is in the background.
  */
 private const val CHECKPOINTS = 100
+
+/** Kick's recordings get a thumbnail once a minute (checked across many VODs, Dec 2026). */
+private const val THUMB_INTERVAL_MS = 60_000L
+private const val SHEET_COLS = 5
+private const val SHEET_TILES = 250
 
 class PlayerController(private val context: Context, private val store: Store) {
     private val tag = "PlayerController"
@@ -944,41 +950,76 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 
     // ---------- Scrub preview ----------
-    // Previews are prepared in the background while the VOD plays, so scrubbing is instant:
-    //  * Fast path: Kick's VODs are Amazon IVS recordings, which can store a JPEG every N seconds
-    //    next to the video (…/media/thumbnails/thumb<n>.jpg). We look for them, work out the
-    //    interval, and preload an evenly spaced set (up to ~200 small images).
-    //  * Fallback: a hidden, muted, lowest-quality player walks through 100 checkpoints (a ratio of
-    //    the VOD length, so 20-minute and 30-hour VODs behave the same) and keeps a small frame of
-    //    each. On mobile data this only happens on demand while scrubbing.
+    // Kick's recordings (Amazon IVS) come with a thumbnail every minute under …/media/thumbnails/:
+    //  * Finished VODs: sprite sheets (thumbnail-sheet-<n>.webp), the ones kick.com's player uses.
+    //    Each holds 250 small tiles (~800 KB per 4 hours), so they're all downloaded up front and
+    //    scrubbing never waits on the network.
+    //  * Live (no sheets yet): one full 1080p JPEG per minute (thumb<n>.jpg, ~175 KB). Loaded on
+    //    demand while scrubbing; an evenly spaced set is preloaded on Wi-Fi only.
+    //  * Anything else (signed playlists): a hidden, muted, lowest-quality player walks through
+    //    100 checkpoints and keeps a small frame of each. On mobile data only on demand.
 
-    /** IVS thumbnail track: thumb<i>.jpg every [intervalMs]; [step] = spacing of preloaded ones. */
-    class ThumbTrack(
-        private val base: String,
-        private val query: String,
-        val intervalMs: Long,
-        val count: Int,
-        val step: Int,
-    ) {
-        fun url(index: Int): String = base + index + ".jpg" + (if (query.isEmpty()) "" else "?$query")
+    /**
+     * Kick's thumbnail sheets for a finished VOD: 5 columns x 50 rows of 16:9 tiles. Sheets are
+     * kept compressed and decoded on demand, at most two at a time (~9 MB each).
+     */
+    inner class ThumbSheets(private val files: List<ByteArray>, private val durationMs: Long) {
+        private val decoded = LinkedHashMap<Int, Bitmap>()
+        private val decoding = HashSet<Int>()
 
-        /** Nearest preloaded thumbnail for a position. */
-        fun indexFor(positionMs: Long): Int {
-            val raw = (positionMs.toDouble() / intervalMs).toInt().coerceAtLeast(0)
-            return ((raw + step / 2) / step) * step
+        /** The sheet and tile rectangle for a position, or null while its sheet decodes. */
+        fun tileFor(positionMs: Long): Pair<Bitmap, android.graphics.Rect>? {
+            val last = (durationMs / THUMB_INTERVAL_MS - 1).coerceAtLeast(0)
+            val i = (positionMs / THUMB_INTERVAL_MS).coerceIn(0, last).toInt()
+                .coerceAtMost(files.size * SHEET_TILES - 1)
+            val sheet = i / SHEET_TILES
+            val bmp = decoded[sheet] ?: run { decode(sheet); return null }
+            val w = bmp.width / SHEET_COLS
+            val h = (w * 9f / 16f).toInt()
+            val x = (i % SHEET_TILES % SHEET_COLS) * w
+            val y = (i % SHEET_TILES / SHEET_COLS) * h
+            if (y + h > bmp.height) return null
+            return bmp to android.graphics.Rect(x, y, x + w, y + h)
+        }
+
+        private fun decode(sheet: Int) {
+            if (!decoding.add(sheet)) return
+            scope.launch {
+                val bmp = withContext(Dispatchers.Default) {
+                    val opts = android.graphics.BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+                    runCatching { android.graphics.BitmapFactory.decodeByteArray(files[sheet], 0, files[sheet].size, opts) }.getOrNull()
+                }
+                decoding.remove(sheet)
+                if (bmp == null || thumbSheets.value !== this@ThumbSheets) return@launch
+                while (decoded.size >= 2) decoded.remove(decoded.keys.first())
+                decoded[sheet] = bmp
+                frameVersion.value++
+            }
         }
     }
 
+    /** Live thumbnails: thumb<i>.jpg once a minute; [step] = spacing of the ones used. */
+    class ThumbTrack(private val base: String, private val query: String, val step: Int) {
+        fun url(index: Int): String = base + index + ".jpg" + (if (query.isEmpty()) "" else "?$query")
+
+        fun indexFor(positionMs: Long, durationMs: Long): Int {
+            val last = (durationMs / THUMB_INTERVAL_MS - 1).coerceAtLeast(0).toInt()
+            val raw = (positionMs / THUMB_INTERVAL_MS).toInt().coerceIn(0, last)
+            return (raw / step) * step
+        }
+    }
+
+    val thumbSheets = MutableStateFlow<ThumbSheets?>(null)
     val thumbTrack = MutableStateFlow<ThumbTrack?>(null)
     private var thumbJob: Job? = null
     private var preloadJob: Job? = null
 
-    private suspend fun headOk(url: String): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun fetchBytes(url: String, head: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
         runCatching {
-            Http.client.newCall(
-                Request.Builder().url(url).head().header("User-Agent", Http.BROWSER_UA).build()
-            ).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+            val req = Request.Builder().url(url).header("User-Agent", Http.BROWSER_UA)
+                .apply { if (head) head() }.build()
+            Http.client.newCall(req).execute().use { if (it.isSuccessful) it.body.bytes() else null }
+        }.getOrNull()
     }
 
     private suspend fun awaitDuration(): Long {
@@ -992,53 +1033,44 @@ class PlayerController(private val context: Context, private val store: Store) {
         return dur
     }
 
-    /** Looks for IVS thumbnails next to the playlist; returns null if there are none. */
-    private suspend fun findThumbs(url: String, dur: Long): ThumbTrack? {
-        if (!url.contains("/media/hls/")) return null
-        val root = url.substringBefore("/media/hls/") + "/media/thumbnails/"
-        val query = url.substringAfter('?', "")
-        fun u(path: String) = root + path + (if (query.isEmpty()) "" else "?$query")
-        val dir = listOf("", "high/", "1080p/", "720p/", "480p/", "360p/", "160p/", "lowest/")
-            .firstOrNull { headOk(u(it + "thumb0.jpg")) }
-        if (dir == null) {
-            Log.i(tag, "No IVS thumbnails under $root; using video previews")
-            return null
-        }
-        // Find the last thumbnail: exponential probe, then binary search.
-        var hi = 1
-        while (hi < 262_144 && headOk(u(dir + "thumb$hi.jpg"))) hi *= 2
-        var lo = if (hi == 1) 0 else hi / 2
-        while (hi - lo > 1) {
-            val mid = (lo + hi) / 2
-            if (headOk(u(dir + "thumb$mid.jpg"))) lo = mid else hi = mid
-        }
-        val count = lo + 1
-        val raw = dur / count
-        val interval = listOf(1_000L, 2_000L, 5_000L, 10_000L, 15_000L, 20_000L, 30_000L, 60_000L, 120_000L)
-            .minByOrNull { abs(it - raw) }?.takeIf { abs(it - raw) < it / 5 } ?: raw.coerceAtLeast(1_000)
-        Log.i(tag, "IVS thumbnails: $count at ${interval}ms under $root$dir")
-        return ThumbTrack(root + dir + "thumb", query, interval, count, step = (count / 200).coerceAtLeast(1))
-    }
-
     /** Starts preparing previews for the VOD that just started. */
     private fun startPreviews(url: String, positionMs: Long) {
         thumbJob?.cancel()
         preloadJob?.cancel()
+        thumbSheets.value = null
         thumbTrack.value = null
         thumbJob = scope.launch {
             val dur = awaitDuration()
             if (dur <= 0) return@launch
-            val track = findThumbs(url, dur)
-            if (track != null) {
-                thumbTrack.value = track
-                // Small images: preload the evenly spaced set on any connection.
-                val loader = coil3.SingletonImageLoader.get(context)
-                var i = 0
-                while (i < track.count) {
-                    loader.enqueue(coil3.request.ImageRequest.Builder(context).data(track.url(i)).build())
-                    i += track.step
+            if (url.contains("/media/hls/")) {
+                val root = url.substringBefore("/media/hls/") + "/media/thumbnails/"
+                val query = url.substringAfter('?', "")
+                fun u(path: String) = root + path + (if (query.isEmpty()) "" else "?$query")
+                val count = ((dur / THUMB_INTERVAL_MS + SHEET_TILES - 1) / SHEET_TILES).toInt().coerceAtLeast(1)
+                val sheets = kotlinx.coroutines.coroutineScope {
+                    (0 until count).map { i -> async { fetchBytes(u("thumbnail-sheet-$i.webp")) } }.map { it.await() }
                 }
-                return@launch
+                if (sheets.first() != null) {
+                    Log.i(tag, "Thumbnail sheets: ${sheets.count { it != null }}/$count")
+                    thumbSheets.value = ThumbSheets(sheets.takeWhile { it != null }.filterNotNull(), dur)
+                    return@launch
+                }
+                if (fetchBytes(u("thumb0.jpg"), head = true) != null) {
+                    val n = (dur / THUMB_INTERVAL_MS).toInt()
+                    val track = ThumbTrack(root + "thumb", query, step = (n / 100).coerceAtLeast(1))
+                    thumbTrack.value = track
+                    if (isMetered()) return@launch
+                    // Preload into the disk cache, decoded small (the preview box is 160x90 dp).
+                    val loader = coil3.SingletonImageLoader.get(context)
+                    for (i in 0 until n step track.step) {
+                        loader.enqueue(
+                            coil3.request.ImageRequest.Builder(context).data(track.url(i))
+                                .size(320, 180).memoryCachePolicy(coil3.request.CachePolicy.DISABLED).build()
+                        )
+                    }
+                    return@launch
+                }
+                Log.i(tag, "No thumbnails under $root; using video previews")
             }
             // Video-frame fallback: warm the preview player; preload all checkpoints on Wi-Fi only.
             previewSeek(positionMs)
@@ -1146,7 +1178,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** Called while the seek bar is dragged: loads that checkpoint now if it isn't cached yet. */
     fun previewScrub(positionMs: Long) {
         scrubbing = true
-        if (thumbTrack.value != null || player.duration <= 0) return
+        if (thumbSheets.value != null || thumbTrack.value != null || player.duration <= 0) return
         val idx = checkpointFor(positionMs)
         if (frameCache.containsKey(idx) || idx == pendingCheckpoint) return
         loadCheckpoint(idx)
@@ -1186,6 +1218,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     private fun releasePreview() {
         thumbJob?.cancel()
         preloadJob?.cancel()
+        thumbSheets.value = null
         thumbTrack.value = null
         preview?.release()
         preview = null

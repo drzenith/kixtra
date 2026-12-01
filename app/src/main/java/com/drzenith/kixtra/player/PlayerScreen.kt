@@ -15,6 +15,7 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
 import android.widget.ImageButton
@@ -100,6 +101,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -477,6 +479,7 @@ private fun ChatResizeHandle(onDrag: (androidx.compose.ui.unit.Dp) -> Unit, onDr
 private fun ScrubPreview(pc: PlayerController, info: ScrubInfo, durationMs: Long) {
     val posMs = info.position
     val track by pc.thumbTrack.collectAsState()
+    val sheets by pc.thumbSheets.collectAsState()
     val frameVersion by pc.frameVersion.collectAsState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val frac = if (durationMs > 0) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
@@ -493,10 +496,23 @@ private fun ScrubPreview(pc: PlayerController, info: ScrubInfo, durationMs: Long
                 contentAlignment = Alignment.Center,
             ) {
                 val t = track
-                if (t != null) {
-                    // Preloaded IVS thumbnail (snapped to the nearest preloaded one).
+                val s = sheets
+                if (s != null) {
+                    // A tile from Kick's thumbnail sheets.
+                    val tile = remember(frameVersion, posMs / 60_000) { s.tileFor(posMs) }
+                    if (tile != null) {
+                        val (bmp, r) = tile
+                        val painter = remember(bmp, r) {
+                            BitmapPainter(bmp.asImageBitmap(), IntOffset(r.left, r.top), IntSize(r.width(), r.height()))
+                        }
+                        Image(painter, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    } else {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
+                    }
+                } else if (t != null) {
+                    // Live: a per-minute JPEG, loaded on demand.
                     AsyncImage(
-                        model = t.url(t.indexFor(posMs)),
+                        model = t.url(t.indexFor(posMs, durationMs)),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
