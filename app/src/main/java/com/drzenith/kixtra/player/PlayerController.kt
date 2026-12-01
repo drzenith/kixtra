@@ -747,7 +747,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                             (dvrUrl ?: KickApi.liveDvrUrl(p.channel))
                                 ?: throw IllegalStateException("This stream has no VOD yet")
                         } else {
-                            KickApi.vodUrl(p.video)
+                            KickApi.vodUrl(p.video, p.channel.id)
                         }
                         metaTitle = p.video.title
                     }

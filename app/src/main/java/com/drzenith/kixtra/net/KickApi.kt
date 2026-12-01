@@ -94,7 +94,7 @@ object KickApi {
                 startTime = v.s("start_time") ?: v.s("created_at"),
                 views = inner.l("views") ?: v.l("views") ?: v.l("viewer_count") ?: 0,
                 category = v.a("categories").objects().firstOrNull().s("name"),
-                source = v.s("source"),
+                source = v.s("source")?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -107,8 +107,32 @@ object KickApi {
             .obj().o("playback_url").s("vod")
     }.onFailure { Log.w(TAG, "stream playback failed for $vodId: $it") }.getOrNull()
 
+    /**
+     * The VOD's id on Kick's newer web API (what kick.com/<channel>/videos/<id> uses). Since
+     * late 2026 the old listing no longer gives a vod id or source, so we find the same stream
+     * in the web listing by start time (and length).
+     */
+    private suspend fun webVideoId(channelId: Long, video: Video): String? = runCatching {
+        val start = com.drzenith.kixtra.chat.parseKickTime(video.startTime) ?: return null
+        val list = Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos").obj().a("data").objects()
+        list.mapNotNull { v ->
+            val id = v.s("id") ?: return@mapNotNull null
+            val t = com.drzenith.kixtra.chat.parseKickTime(v.s("start_time")) ?: return@mapNotNull null
+            val gap = kotlin.math.abs(t.toEpochMilli() - start.toEpochMilli())
+            val sameLength = video.durationMs > 0 && kotlin.math.abs((v.l("duration") ?: -1) * 1000 - video.durationMs) <= 2_000
+            Triple(id, gap, sameLength)
+        }.filter { it.second <= 5 * 60_000 || it.third }
+            .minByOrNull { if (it.third) it.second - 10 * 60_000 else it.second }?.first
+    }.onFailure { Log.w(TAG, "web video lookup failed: $it") }.getOrNull()
+
+    /** Playlist from the web API's video detail (its recording_url). */
+    private suspend fun webRecordingUrl(channelId: Long, webId: String): String? = runCatching {
+        Http.getJson("https://web.kick.com/api/v1/channels/$channelId/videos/${enc(webId)}")
+            .obj().o("data").s("recording_url")?.takeIf { it.startsWith("http") }
+    }.onFailure { Log.w(TAG, "web video detail failed: $it") }.getOrNull()
+
     /** Resolves a playable m3u8 for a VOD, including VODs of streams that are still live. */
-    suspend fun vodUrl(video: Video): String {
+    suspend fun vodUrl(video: Video, channelId: Long = 0): String {
         var vodId = video.vodId
         var detailSource: String? = null
         if (vodId == null && video.uuid != null) {
@@ -119,8 +143,15 @@ object KickApi {
             }.onFailure { Log.w(TAG, "video detail failed: $it") }
         }
         vodId?.let { id -> streamPlayback(id)?.let { return it } }
-        detailSource?.let { return it }
-        video.source?.let { return it }
+        detailSource?.takeIf { it.isNotBlank() }?.let { return it }
+        video.source?.takeIf { it.isNotBlank() }?.let { return it }
+        // Newer web API: find the video there, then its recording (or a minted playback URL).
+        if (channelId > 0) {
+            webVideoId(channelId, video)?.let { webId ->
+                webRecordingUrl(channelId, webId)?.let { return it }
+                streamPlayback(webId)?.let { return it }
+            }
+        }
         throw ApiException(0, "Couldn't get a playback URL for this video")
     }
 
