@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -82,9 +83,8 @@ fun ChatView(
     }
 
     Column(if (overlay) modifier else modifier.background(MaterialTheme.colorScheme.surfaceContainer)) {
-        // Only problems are worth a line ("Reconnecting…", "unavailable"); "Live chat" /
-        // "Chat replay" go without saying.
-        val note = status.takeIf { showStatus && it.isNotBlank() && it != "Live chat" && it != "Chat replay" }
+        // Only problems get a line ("Reconnecting…", "unavailable").
+        val note = status.takeIf { showStatus && it.isNotBlank() }
         if (note != null || onPopOut != null) {
             Row(Modifier.fillMaxWidth().height(30.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -126,6 +126,27 @@ fun ChatView(
             }
         }
     }
+}
+
+/**
+ * Chat for a [ChatSource]. Collects its messages here, so new messages only redraw the chat,
+ * not the player around it.
+ */
+@Composable
+fun ChatPanel(
+    chat: ChatSource?,
+    modifier: Modifier = Modifier,
+    overlay: Boolean = false,
+    showStatus: Boolean = true,
+    onPopOut: (() -> Unit)? = null,
+) {
+    if (chat == null) {
+        ChatView(emptyList(), "", modifier, overlay, showStatus, onPopOut)
+        return
+    }
+    val messages by chat.messages.collectAsState()
+    val status by chat.status.collectAsState()
+    ChatView(messages, status, modifier, overlay, showStatus, onPopOut)
 }
 
 private fun badgePrefix(badges: List<String>): String = buildString {

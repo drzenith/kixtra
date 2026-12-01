@@ -113,7 +113,7 @@ import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.TimeBar
 import com.drzenith.kixtra.chat.ChatSource
-import com.drzenith.kixtra.chat.ChatView
+import com.drzenith.kixtra.chat.ChatPanel
 import com.drzenith.kixtra.ui.AccentCyan
 import com.drzenith.kixtra.ui.AccentViolet
 import com.drzenith.kixtra.ui.Actions
@@ -399,8 +399,6 @@ fun PlayerScreen(actions: Actions) {
         )
     }
 
-    val chatMessages = chat?.messages?.collectAsState()
-    val chatStatus = chat?.status?.collectAsState()
     val zone = Modifier.onGloballyPositioned { actions.sheet.zoneCoords = it }
 
     val aspect by pc.videoAspect.collectAsState()
@@ -416,8 +414,8 @@ fun PlayerScreen(actions: Actions) {
             video(Modifier.weight(1f).fillMaxHeight())
             if (chat != null && chatInLandscape) {
                 Box(Modifier.width(sideWidth).fillMaxHeight()) {
-                    ChatView(
-                        chatMessages?.value ?: emptyList(), chatStatus?.value ?: "", Modifier.fillMaxSize(),
+                    ChatPanel(
+                        chat, Modifier.fillMaxSize(),
                         onPopOut = {
                             chatInLandscape = false
                             overlayOn = true
@@ -441,7 +439,7 @@ fun PlayerScreen(actions: Actions) {
             }
             if (chat != null) {
                 Box(Modifier.width(sideWidth).fillMaxHeight().then(fadeWithSheet)) {
-                    ChatView(chatMessages?.value ?: emptyList(), chatStatus?.value ?: "", Modifier.fillMaxSize())
+                    ChatPanel(chat, Modifier.fillMaxSize())
                     Box(Modifier.align(Alignment.CenterStart)) { sideChat() }
                 }
             }
@@ -454,7 +452,7 @@ fun PlayerScreen(actions: Actions) {
                 Box(fadeWithSheet) { InfoBar(actions) }
             }
             if (chat != null) {
-                ChatView(chatMessages?.value ?: emptyList(), chatStatus?.value ?: "", Modifier.fillMaxWidth().weight(1f).then(fadeWithSheet))
+                ChatPanel(chat, Modifier.fillMaxWidth().weight(1f).then(fadeWithSheet))
             }
         }
     }
@@ -590,7 +588,6 @@ private fun barIcon(ctx: Context, res: Int, label: String): ImageButton = ImageB
 private fun OverlayChat(chat: ChatSource, actions: Actions, onClose: () -> Unit) {
     val store = actions.store
     val sheet = actions.sheet
-    val messages by chat.messages.collectAsState()
     DisposableEffect(Unit) { onDispose { sheet.excludeCoords = null } }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val maxW = maxWidth
@@ -636,7 +633,7 @@ private fun OverlayChat(chat: ChatSource, actions: Actions, onClose: () -> Unit)
                     }
                 }
         ) {
-            ChatView(messages, "", Modifier.fillMaxSize(), overlay = true, showStatus = false)
+            ChatPanel(chat, Modifier.fillMaxSize(), overlay = true, showStatus = false)
             AnimatedVisibility(
                 visible = controls,
                 modifier = Modifier.align(Alignment.TopCenter),

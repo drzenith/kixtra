@@ -70,11 +70,16 @@ fun HomeScreen(state: Screen.Home, actions: Actions) {
 
     // Keep follows' live status and the Live list fresh while Home is on screen, and refresh
     // right away when you come back to the app (the loop pauses while the app is in the
-    // background, then runs again on return).
+    // background, then runs again on return). Paused while the full player covers Home, so
+    // it doesn't compete with the video for bandwidth.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(follows) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
+                if (actions.playerExpanded) {
+                    delay(5_000)
+                    continue
+                }
                 val now = System.currentTimeMillis()
                 val followsAge = now - state.followsLoadedAt
                 if (state.follows.data == null || followsAge > 60_000 || state.follows.data?.size != follows.size) {
@@ -129,9 +134,13 @@ fun HomeScreen(state: Screen.Home, actions: Actions) {
 
 // ---------- Following ----------
 
-/** Fetches each followed channel; works out when offline ones were last live. */
-private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store): List<Channel> = coroutineScope {
+/**
+ * Fetches each followed channel; works out when offline ones were last live. That only changes
+ * when a channel goes offline, so it's looked up once and then reused from [previous].
+ */
+private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store, previous: List<Channel>?): List<Channel> = coroutineScope {
     val now = System.currentTimeMillis()
+    val before = previous?.associateBy { it.slug.lowercase() } ?: emptyMap()
     list.map { f ->
         async {
             val ch = runCatching { KickApi.channel(f.slug) }.getOrElse {
@@ -141,7 +150,9 @@ private suspend fun fetchFollows(list: List<FollowedChannel>, store: Store): Lis
                 store.saveLastLive(f.slug, now)
                 ch.copy(lastLiveMs = now)
             } else {
-                val fromApi = if (ch.id != 0L) KickApi.lastLive(ch.id) else null
+                val prev = before[f.slug.lowercase()]
+                val known = prev?.takeIf { it.live == null }?.lastLiveMs
+                val fromApi = known ?: if (ch.id != 0L) KickApi.lastLive(ch.id) else null
                 fromApi?.let { store.saveLastLive(f.slug, it) }
                 ch.copy(lastLiveMs = listOfNotNull(fromApi, store.lastLive(f.slug)).maxOrNull())
             }
@@ -155,7 +166,7 @@ private fun refreshFollows(state: Screen.Home, follows: List<FollowedChannel>, s
     state.follows.error = null
     scope.launch {
         try {
-            val channels = fetchFollows(follows, store)
+            val channels = fetchFollows(follows, store, state.follows.data)
             state.follows.data = channels
             state.followsLoadedAt = System.currentTimeMillis()
         } catch (e: Exception) {
@@ -188,7 +199,7 @@ private fun FollowingTab(state: Screen.Home, follows: List<FollowedChannel>, act
         EmptyBox("No follows yet. Open a channel and tap Follow. Follows are saved on this device.")
         return
     }
-    val (live, offline) = splitFollows(state, follows)
+    val (live, offline) = remember(state.follows.data, follows) { splitFollows(state, follows) }
 
     // Pull down to refresh. Only show the spinner for refreshes you started by pulling,
     // not the automatic background ones.
@@ -248,7 +259,7 @@ private fun LiveTab(state: Screen.Home, actions: Actions, scope: CoroutineScope)
         loadStreams(state, scope)
     }
     val hide = actions.store.hideMature
-    val liveFollows = splitFollows(state, follows).first
+    val liveFollows = remember(state.follows.data, follows) { splitFollows(state, follows).first }
     var pulled by remember { mutableStateOf(false) }
     LaunchedEffect(state.streams.refreshing) { if (!state.streams.refreshing) pulled = false }
     PullToRefreshBox(

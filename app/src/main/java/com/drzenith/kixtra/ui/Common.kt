@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
 import com.drzenith.kixtra.App
@@ -157,7 +158,8 @@ fun Badge(text: String, color: Color, textColor: Color = Color.White, modifier: 
 
 /**
  * 16:9 thumbnail. [refreshKey]: Kick reuses the same address for a channel's live thumbnail, so
- * live cards pass a key that changes every couple of minutes to fetch a fresh one.
+ * live cards pass a key that changes every couple of minutes to fetch a fresh one. Those
+ * short-lived pictures stay in memory only (no disk cache entry per refresh).
  */
 @Composable
 fun Thumb(url: String?, modifier: Modifier = Modifier, refreshKey: Long? = null, overlay: @Composable () -> Unit = {}) {
@@ -166,7 +168,7 @@ fun Thumb(url: String?, modifier: Modifier = Modifier, refreshKey: Long? = null,
         if (url == null || refreshKey == null) url
         else ImageRequest.Builder(context).data(url)
             .memoryCacheKey("$url#$refreshKey")
-            .diskCacheKey("$url#$refreshKey")
+            .diskCachePolicy(CachePolicy.DISABLED)
             .build()
     }
     Box(

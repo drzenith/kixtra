@@ -45,12 +45,12 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import com.drzenith.kixtra.chat.ChatSource
 import com.drzenith.kixtra.chat.LiveChat
 import com.drzenith.kixtra.chat.ReplayChat
 import com.drzenith.kixtra.chat.StreamEvents
 import com.drzenith.kixtra.chat.parseKickTime
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -512,59 +512,68 @@ class PlayerController(private val context: Context, private val store: Store) {
         ).also { it.start() }
     }
 
+    /** Each loop only runs while there's something it applies to (none when nothing plays). */
     private fun initLoops() {
-        // While watching a live VOD: check now and then whether the stream has ended, and right
-        // away if playback stalls.
+        // While watching a stream: check now and then whether it has ended, and right away if
+        // playback stalls.
         scope.launch {
-            var lastCheck = System.currentTimeMillis()
-            var stalledSince = 0L
-            while (isActive) {
-                delay(5_000)
-                val p = current.value
-                if (p == null || !((p is Playable.Vod && p.growing) || p is Playable.Live) || loading.value || ended.value != null) {
-                    stalledSince = 0L
-                    continue
-                }
-                val now = System.currentTimeMillis()
-                val stalled = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
-                stalledSince = if (stalled) (stalledSince.takeIf { it > 0 } ?: now) else 0L
-                val due = now - lastCheck > 90_000 || (stalledSince > 0 && now - stalledSince > 15_000)
-                if (due && endJob?.isActive != true) {
-                    lastCheck = now
-                    stalledSince = 0L
-                    endJob = scope.launch { if (streamEnded(p)) onStreamOver(p) }
+            current.collectLatest { p ->
+                if (!(p is Playable.Live || (p is Playable.Vod && p.growing))) return@collectLatest
+                var lastCheck = System.currentTimeMillis()
+                var stalledSince = 0L
+                while (true) {
+                    delay(5_000)
+                    if (loading.value || ended.value != null) {
+                        stalledSince = 0L
+                        continue
+                    }
+                    val now = System.currentTimeMillis()
+                    val stalled = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+                    stalledSince = if (stalled) (stalledSince.takeIf { it > 0 } ?: now) else 0L
+                    val due = now - lastCheck > 90_000 || (stalledSince > 0 && now - stalledSince > 15_000)
+                    if (due && endJob?.isActive != true) {
+                        lastCheck = now
+                        stalledSince = 0L
+                        endJob = scope.launch { if (streamEnded(p)) onStreamOver(p) }
+                    }
                 }
             }
         }
-        // Catching up to live at >1x: drop to 1x right before the live point instead of stalling.
+        // Live VOD: track how it grows, and when catching up at >1x drop to 1x right before the
+        // live point instead of stalling.
         scope.launch {
-            while (isActive) {
-                delay(250)
-                val p = current.value as? Playable.Vod
-                if (p == null || !p.growing || player.duration <= 0) {
+            current.collectLatest { p ->
+                if (p !is Playable.Vod || !p.growing) {
                     atLive.value = false
-                    continue
+                    return@collectLatest
                 }
-                trackGrowth(p)
-                val remaining = player.duration - player.currentPosition
-                val edge = liveEdgeOffsetMs()
-                if (player.playbackParameters.speed > 1f && remaining <= edge) {
-                    // Caught up at >1x: back to 1x, and you're live.
-                    autoSpeed = true
-                    player.setPlaybackSpeed(1f)
-                    atLive.value = true
-                    notice.value = "Caught up to live, playing at 1x"
-                } else if (atLive.value && liveLagMs(player.currentPosition) > liveLagLimitMs() + 10_000) {
-                    // Fell well behind (e.g. a long buffer): no longer live.
-                    atLive.value = false
+                while (true) {
+                    delay(250)
+                    if (player.duration <= 0) continue
+                    trackGrowth(p)
+                    val remaining = player.duration - player.currentPosition
+                    val edge = liveEdgeOffsetMs()
+                    if (player.playbackParameters.speed > 1f && remaining <= edge) {
+                        // Caught up at >1x: back to 1x, and you're live.
+                        autoSpeed = true
+                        player.setPlaybackSpeed(1f)
+                        atLive.value = true
+                        notice.value = "Caught up to live, playing at 1x"
+                    } else if (atLive.value && liveLagMs(player.currentPosition) > liveLagLimitMs() + 10_000) {
+                        // Fell well behind (e.g. a long buffer): no longer live.
+                        atLive.value = false
+                    }
                 }
             }
         }
-        // Save resume positions periodically.
+        // Save resume positions periodically while a video is loaded.
         scope.launch {
-            while (isActive) {
-                delay(10_000)
-                saveProgress()
+            current.collectLatest { p ->
+                if (p !is Playable.Vod) return@collectLatest
+                while (true) {
+                    delay(10_000)
+                    saveProgress()
+                }
             }
         }
     }
@@ -795,11 +804,18 @@ class PlayerController(private val context: Context, private val store: Store) {
         return if (dur > 0 && saved > dur - 15_000) 0L else saved
     }
 
+    private var lastSaved: Triple<String, Long, Boolean>? = null
+
     fun saveProgress() {
         val p = current.value as? Playable.Vod ?: return
         if (player.mediaItemCount == 0) return
-        store.savePosition(p.video.id, player.currentPosition.coerceAtLeast(0))
-        if (p.growing) store.saveWasLive(p.video.id, atLive.value)
+        val pos = player.currentPosition.coerceAtLeast(0)
+        val live = p.growing && atLive.value
+        // Paused or barely moved: nothing to write.
+        val last = lastSaved
+        if (last != null && last.first == p.video.id && abs(last.second - pos) < 2_000 && last.third == live) return
+        store.savePosition(p.video.id, pos, live)
+        lastSaved = Triple(p.video.id, pos, live)
     }
 
     /** Re-resolves the playlist URL and continues where we were (e.g. an expired signed URL). */
@@ -906,6 +922,10 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** App went to the background (not PiP): keep audio going without downloading video, or pause. */
     fun onBackground() {
         saveProgress()
+        // Nobody sees chat in the background: drop it (it reloads on return).
+        chat.value?.stop()
+        chat.value = null
+        chatKey = null
         if (current.value == null) return
         if (store.backgroundAudio && player.playWhenReady) {
             inBackground = true
@@ -920,6 +940,7 @@ class PlayerController(private val context: Context, private val store: Store) {
             inBackground = false
             applyVideoDisabled()
         }
+        syncChat()
     }
 
     // ---------- Scrub preview ----------
@@ -1046,12 +1067,21 @@ class PlayerController(private val context: Context, private val store: Store) {
     /** Bumped whenever a new frame is cached, so the preview recomposes. */
     val frameVersion = MutableStateFlow(0)
 
-    private fun checkpointStep(): Long = (player.duration / CHECKPOINTS).coerceAtLeast(1_000)
+    /**
+     * Spacing of preview checkpoints, fixed when previews start: a live VOD keeps getting longer,
+     * and frames already cached must keep meaning the same spot (later parts get more checkpoints).
+     */
+    private var checkpointStepMs = 0L
+
+    private fun checkpointStep(): Long {
+        if (checkpointStepMs <= 0 && player.duration > 0) checkpointStepMs = (player.duration / CHECKPOINTS).coerceAtLeast(1_000)
+        return checkpointStepMs.coerceAtLeast(1_000)
+    }
 
     fun checkpointFor(positionMs: Long): Int {
         if (player.duration <= 0) return 0
         val step = checkpointStep()
-        return ((positionMs + step / 2) / step).toInt().coerceIn(0, CHECKPOINTS)
+        return ((positionMs + step / 2) / step).toInt().coerceIn(0, (player.duration / step).toInt())
     }
 
     /** The cached frame for a checkpoint, or the nearest one we have so far. */
@@ -1161,6 +1191,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         preview = null
         previewUrl = null
         pendingCheckpoint = -1
+        checkpointStepMs = 0L
         frameWaiter = null
         frameCache.clear()
         frameVersion.value++

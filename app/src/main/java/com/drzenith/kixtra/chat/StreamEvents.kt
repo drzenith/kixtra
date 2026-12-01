@@ -13,7 +13,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -52,10 +51,7 @@ class StreamEvents(
 
     private fun connect() {
         if (stopped) return
-        val cfg = config ?: KickApi.FALLBACK_PUSHER
-        val url = "wss://ws-${cfg.cluster}.pusher.com/app/${cfg.key}?protocol=7&client=js&version=8.4.0&flash=false"
-        val req = Request.Builder().url(url).header("Origin", "https://kick.com").header("User-Agent", Http.BROWSER_UA).build()
-        socket = wsClient.newWebSocket(req, object : WebSocketListener() {
+        socket = openPusher(config, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = retry()
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry()

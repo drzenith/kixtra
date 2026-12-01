@@ -12,6 +12,34 @@ import org.json.JSONObject
 class Store(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("kixtra", Context.MODE_PRIVATE)
 
+    /**
+     * Resume spots, in their own file because they're written every few seconds while watching
+     * (SharedPreferences rewrites the whole file each time). One entry per video id:
+     * "positionMs,savedAtMs,wasLive". Kick keeps videos ~30 days, so older entries are dropped.
+     */
+    private val positions: SharedPreferences = context.getSharedPreferences("positions", Context.MODE_PRIVATE)
+
+    init {
+        val cutoff = System.currentTimeMillis() - 60L * 24 * 3600 * 1000
+        val stale = positions.all.filter { (_, v) -> (v as? String)?.split(',')?.getOrNull(1)?.toLongOrNull()?.let { it < cutoff } ?: true }
+        if (stale.isNotEmpty()) positions.edit { stale.keys.forEach { remove(it) } }
+        // Older builds kept positions in the main file. Move over the ones keyed by Kick's current
+        // video ids (UUIDs); the rest used ids Kick no longer has.
+        val all = prefs.all
+        val old = all.keys.filter { it.startsWith("pos_") || it.startsWith("live_") }
+        if (old.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            positions.edit {
+                old.filter { it.startsWith("pos_") && it.length == 40 && it.count { c -> c == '-' } == 4 }.forEach { k ->
+                    val id = k.removePrefix("pos_")
+                    val live = all["live_$id"] == true
+                    if (!positions.contains(id)) putString(id, "${all[k]},$now,${if (live) 1 else 0}")
+                }
+            }
+            prefs.edit { old.forEach { remove(it) } }
+        }
+    }
+
     // ---- Settings ----
     var backgroundAudio: Boolean
         get() = prefs.getBoolean("bg_audio", true)
@@ -92,16 +120,18 @@ class Store(context: Context) {
         if (ms > (lastLive(slug) ?: 0L)) prefs.edit { putLong("lastlive_${slug.lowercase()}", ms) }
     }
 
-    // ---- Resume positions ----
-    fun position(key: String): Long = prefs.getLong("pos_$key", 0L)
-    fun savePosition(key: String, ms: Long) = prefs.edit { putLong("pos_$key", ms) }
+    // ---- Resume positions (by video id; shared by watching a stream live and as a VOD) ----
+    private fun entry(videoId: String): List<String> = positions.getString(videoId, null)?.split(',') ?: emptyList()
 
-    /** Saved spot in a stream's video (shared by watching it live and as a VOD). */
+    fun position(videoId: String): Long = entry(videoId).getOrNull(0)?.toLongOrNull() ?: 0L
     fun positionFor(video: Video): Long = position(video.id)
 
     /** Whether you were at LIVE when you last left this stream. */
-    fun wasLive(key: String): Boolean = prefs.getBoolean("live_$key", false)
-    fun saveWasLive(key: String, live: Boolean) = prefs.edit { putBoolean("live_$key", live) }
+    fun wasLive(videoId: String): Boolean = entry(videoId).getOrNull(2) == "1"
+
+    fun savePosition(videoId: String, ms: Long, wasLive: Boolean = false) = positions.edit {
+        putString(videoId, "$ms,${System.currentTimeMillis()},${if (wasLive) 1 else 0}")
+    }
 
     // ---- Search history (newest first) ----
     private val _searchHistory = MutableStateFlow(loadHistory())

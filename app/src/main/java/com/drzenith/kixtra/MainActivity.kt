@@ -231,8 +231,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shouldEnterPip(): Boolean =
-        app.store.pipEnabled && app.playerController.current.value != null && app.playerController.player.isPlaying &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+        app.store.pipEnabled && app.playerController.current.value != null && app.playerController.player.isPlaying
 
     private fun updatePipParams() {
         runCatching { setPictureInPictureParams(pipParams()) }

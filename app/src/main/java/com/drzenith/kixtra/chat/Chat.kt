@@ -65,13 +65,22 @@ fun parseKickTime(value: String?): Instant? {
 private const val MAX_MESSAGES = 250
 
 /** WebSocket client with keep-alive pings, so a dead connection is detected and reconnected. */
-internal val wsClient by lazy {
+private val wsClient by lazy {
     Http.client.newBuilder().pingInterval(25, java.util.concurrent.TimeUnit.SECONDS).build()
+}
+
+/** Opens a socket to Kick's public Pusher app (chat and channel events). */
+internal fun openPusher(config: KickApi.PusherConfig?, listener: WebSocketListener): WebSocket {
+    val cfg = config ?: KickApi.FALLBACK_PUSHER
+    val url = "wss://ws-${cfg.cluster}.pusher.com/app/${cfg.key}?protocol=7&client=js&version=8.4.0&flash=false"
+    val req = Request.Builder().url(url).header("Origin", "https://kick.com").header("User-Agent", Http.BROWSER_UA).build()
+    return wsClient.newWebSocket(req, listener)
 }
 
 /** Common shape of live chat and VOD chat replay. */
 interface ChatSource {
     val messages: StateFlow<List<ChatMsg>>
+    /** A problem worth showing ("Reconnecting…"); empty when all is well. */
     val status: StateFlow<String>
     fun start()
     fun stop()
@@ -86,9 +95,13 @@ class LiveChat(
     private val tag = "LiveChat"
     private val _messages = MutableStateFlow<List<ChatMsg>>(emptyList())
     override val messages: StateFlow<List<ChatMsg>> = _messages
-    override val status = MutableStateFlow("Connecting…")
+    override val status = MutableStateFlow("")
 
     private val seen = LinkedHashSet<String>()
+    /** Messages received but not yet shown: busy chats arrive many per second, so the list is
+     * updated in batches (a few times a second) rather than once per message. */
+    private val pending = ArrayList<ChatMsg>()
+    private var flushJob: Job? = null
     private var socket: WebSocket? = null
     @Volatile private var subscribed = false
     @Volatile private var lastEventAt = 0L
@@ -124,6 +137,7 @@ class LiveChat(
     override fun stop() {
         stopped = true
         job?.cancel()
+        flushJob?.cancel()
         socket?.close(1000, null)
         socket = null
     }
@@ -133,16 +147,26 @@ class LiveChat(
         val fresh = batch.filter { seen.add(it.id) }
         if (fresh.isEmpty()) return
         while (seen.size > 2000) seen.remove(seen.first())
-        _messages.value = (_messages.value + fresh).takeLast(MAX_MESSAGES)
+        pending += fresh
+        if (flushJob?.isActive != true && !stopped) {
+            flushJob = scope.launch {
+                delay(150)
+                flush()
+            }
+        }
+    }
+
+    @Synchronized
+    private fun flush() {
+        if (pending.isEmpty()) return
+        _messages.value = (_messages.value + pending).takeLast(MAX_MESSAGES)
+        pending.clear()
     }
 
     private fun connect() {
         if (stopped) return
-        val cfg = config ?: KickApi.FALLBACK_PUSHER
-        val url = "wss://ws-${cfg.cluster}.pusher.com/app/${cfg.key}?protocol=7&client=js&version=8.4.0&flash=false"
-        val req = Request.Builder().url(url).header("Origin", "https://kick.com").header("User-Agent", Http.BROWSER_UA).build()
         lastEventAt = System.currentTimeMillis()
-        socket = wsClient.newWebSocket(req, object : WebSocketListener() {
+        socket = openPusher(config, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -173,7 +197,7 @@ class LiveChat(
             )
             "pusher_internal:subscription_succeeded" -> {
                 subscribed = true
-                status.value = "Live chat"
+                status.value = ""
             }
             "pusher:ping" -> ws.send("""{"event":"pusher:pong","data":{}}""")
             "pusher:error" -> {
@@ -207,7 +231,7 @@ class ReplayChat(
 ) : ChatSource {
     private val _messages = MutableStateFlow<List<ChatMsg>>(emptyList())
     override val messages: StateFlow<List<ChatMsg>> = _messages
-    override val status = MutableStateFlow("Chat replay")
+    override val status = MutableStateFlow("")
 
     private val buffer = LinkedHashMap<String, ChatMsg>()
     private val fetched = HashSet<Long>()
@@ -282,7 +306,7 @@ class ReplayChat(
             status.value = "Chat replay unavailable"
             return false
         }
-        status.value = "Chat replay"
+        status.value = ""
         list.mapNotNull(ChatMsg::parse).forEach { m ->
             val t = m.time ?: return@forEach
             val offset = t.toEpochMilli() - start.toEpochMilli()

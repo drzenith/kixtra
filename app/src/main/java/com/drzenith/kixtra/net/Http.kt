@@ -36,8 +36,9 @@ object Http {
 
     private val webViewHosts: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    suspend fun getJson(url: String): JsonElement = request(url, "GET", null)
-    suspend fun postJson(url: String, body: String): JsonElement = request(url, "POST", body)
+    // Network and JSON parsing both run off the main thread (callers are often UI/player scopes).
+    suspend fun getJson(url: String): JsonElement = withContext(Dispatchers.IO) { request(url, "GET", null) }
+    suspend fun postJson(url: String, body: String): JsonElement = withContext(Dispatchers.IO) { request(url, "POST", body) }
 
     private fun looksJson(text: String): Boolean {
         val t = text.trimStart()
@@ -66,20 +67,19 @@ object Http {
         throw ApiException(code, if (code == 404) "Not found" else "Kick request failed (HTTP $code)")
     }
 
-    private suspend fun okhttp(url: String, method: String, body: String?): Pair<Int, String> =
-        withContext(Dispatchers.IO) {
-            val builder = Request.Builder()
-                .url(url)
-                .header("User-Agent", BROWSER_UA)
-                .header("Accept", "application/json")
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .header("Origin", "https://kick.com")
-                .header("Referer", "https://kick.com/")
-            if (method == "POST") {
-                builder.post((body ?: "{}").toRequestBody("application/json".toMediaType()))
-            }
-            client.newCall(builder.build()).execute().use { resp ->
-                resp.code to resp.body.string()
-            }
+    private fun okhttp(url: String, method: String, body: String?): Pair<Int, String> {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", BROWSER_UA)
+            .header("Accept", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Origin", "https://kick.com")
+            .header("Referer", "https://kick.com/")
+        if (method == "POST") {
+            builder.post((body ?: "{}").toRequestBody("application/json".toMediaType()))
         }
+        return client.newCall(builder.build()).execute().use { resp ->
+            resp.code to resp.body.string()
+        }
+    }
 }
