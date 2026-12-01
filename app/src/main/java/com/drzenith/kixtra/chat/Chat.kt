@@ -1,12 +1,8 @@
 package com.drzenith.kixtra.chat
 
-import android.util.Log
-import com.drzenith.kixtra.net.Http
 import com.drzenith.kixtra.net.KickApi
 import com.drzenith.kixtra.net.a
-import com.drzenith.kixtra.net.l
 import com.drzenith.kixtra.net.o
-import com.drzenith.kixtra.net.obj
 import com.drzenith.kixtra.net.objects
 import com.drzenith.kixtra.net.s
 import kotlinx.coroutines.CoroutineScope
@@ -17,10 +13,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneOffset
@@ -64,19 +56,6 @@ fun parseKickTime(value: String?): Instant? {
 
 private const val MAX_MESSAGES = 250
 
-/** WebSocket client with keep-alive pings, so a dead connection is detected and reconnected. */
-private val wsClient by lazy {
-    Http.client.newBuilder().pingInterval(25, java.util.concurrent.TimeUnit.SECONDS).build()
-}
-
-/** Opens a socket to Kick's public Pusher app (chat and channel events). */
-internal fun openPusher(config: KickApi.PusherConfig?, listener: WebSocketListener): WebSocket {
-    val cfg = config ?: KickApi.FALLBACK_PUSHER
-    val url = "wss://ws-${cfg.cluster}.pusher.com/app/${cfg.key}?protocol=7&client=js&version=8.4.0&flash=false"
-    val req = Request.Builder().url(url).header("Origin", "https://kick.com").header("User-Agent", Http.BROWSER_UA).build()
-    return wsClient.newWebSocket(req, listener)
-}
-
 /** Common shape of live chat and VOD chat replay. */
 interface ChatSource {
     val messages: StateFlow<List<ChatMsg>>
@@ -86,48 +65,52 @@ interface ChatSource {
     fun stop()
 }
 
-/** Live chat over Kick's public Pusher socket, with history polling as a fallback. */
+/** Live chat over the channel's Pusher socket, with history polling as a fallback. */
 class LiveChat(
     private val channelId: Long,
     private val chatroomId: Long,
     private val scope: CoroutineScope,
 ) : ChatSource {
-    private val tag = "LiveChat"
     private val _messages = MutableStateFlow<List<ChatMsg>>(emptyList())
     override val messages: StateFlow<List<ChatMsg>> = _messages
     override val status = MutableStateFlow("")
 
+    private val topic = "chatrooms.$chatroomId.v2"
     private val seen = LinkedHashSet<String>()
     /** Messages received but not yet shown: busy chats arrive many per second, so the list is
      * updated in batches (a few times a second) rather than once per message. */
     private val pending = ArrayList<ChatMsg>()
     private var flushJob: Job? = null
-    private var socket: WebSocket? = null
-    @Volatile private var subscribed = false
-    @Volatile private var lastEventAt = 0L
+    private var socket: PusherSocket? = null
+    private var unsubscribe: (() -> Unit)? = null
     @Volatile private var stopped = false
-    private var config: KickApi.PusherConfig? = null
     private var job: Job? = null
 
     override fun start() {
+        val sock = PusherSocket.acquire(channelId, scope)
+        socket = sock
+        unsubscribe = sock.subscribe(topic) { event, data ->
+            if (event == "App\\Events\\ChatMessageEvent") data?.let { ChatMsg.parse(it) }?.let { add(listOf(it)) }
+        }
         job = scope.launch {
             runCatching { KickApi.chatHistory(channelId) }
                 .onSuccess { list -> add(list.mapNotNull(ChatMsg::parse).sortedBy { it.time }) }
-            config = KickApi.pusherConfig(channelId)
-            connect()
-            // Fallback: if the socket isn't working, poll recent history.
-            delay(10_000)
+            var connectedOnce = false
+            var since = System.currentTimeMillis()
             while (isActive && !stopped) {
-                if (!subscribed) {
-                    status.value = "Chat (polling)"
-                    runCatching { KickApi.chatHistory(channelId) }
-                        .onSuccess { list -> add(list.mapNotNull(ChatMsg::parse).sortedBy { it.time }) }
-                } else if (System.currentTimeMillis() - lastEventAt > 150_000) {
-                    // Watchdog: Pusher sends at least a ping every ~2 minutes. Silence means the
-                    // connection died without telling us; force a reconnect.
-                    Log.w(tag, "chat socket silent, reconnecting")
-                    subscribed = false
-                    socket?.cancel()
+                val ok = topic in sock.subscribed.value
+                if (ok) {
+                    connectedOnce = true
+                    since = System.currentTimeMillis()
+                    status.value = ""
+                } else {
+                    if (connectedOnce) status.value = "Reconnecting…"
+                    if (System.currentTimeMillis() - since > 10_000) {
+                        // The socket isn't working: poll recent history meanwhile.
+                        if (!connectedOnce) status.value = "Chat (polling)"
+                        runCatching { KickApi.chatHistory(channelId) }
+                            .onSuccess { list -> add(list.mapNotNull(ChatMsg::parse).sortedBy { it.time }) }
+                    }
                 }
                 delay(3_000)
             }
@@ -138,7 +121,9 @@ class LiveChat(
         stopped = true
         job?.cancel()
         flushJob?.cancel()
-        socket?.close(1000, null)
+        unsubscribe?.invoke()
+        unsubscribe = null
+        socket?.let { PusherSocket.release(it) }
         socket = null
     }
 
@@ -161,64 +146,6 @@ class LiveChat(
         if (pending.isEmpty()) return
         _messages.value = (_messages.value + pending).takeLast(MAX_MESSAGES)
         pending.clear()
-    }
-
-    private fun connect() {
-        if (stopped) return
-        lastEventAt = System.currentTimeMillis()
-        socket = openPusher(config, object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, text: String) = handle(webSocket, text)
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(tag, "socket failure: $t")
-                retry()
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry()
-        })
-    }
-
-    private fun retry() {
-        subscribed = false
-        if (stopped) return
-        status.value = "Reconnecting…"
-        scope.launch {
-            delay(3_000)
-            connect()
-        }
-    }
-
-    private fun handle(ws: WebSocket, text: String) {
-        lastEventAt = System.currentTimeMillis()
-        val o = runCatching { Http.json.parseToJsonElement(text).obj() }.getOrNull() ?: return
-        when (o.s("event")) {
-            "pusher:connection_established" -> ws.send(
-                """{"event":"pusher:subscribe","data":{"auth":"","channel":"chatrooms.$chatroomId.v2"}}"""
-            )
-            "pusher_internal:subscription_succeeded" -> {
-                subscribed = true
-                status.value = ""
-            }
-            "pusher:ping" -> ws.send("""{"event":"pusher:pong","data":{}}""")
-            "pusher:error" -> {
-                val data = o["data"]
-                val code = runCatching {
-                    (data.obj() ?: Http.json.parseToJsonElement(o.s("data") ?: "{}").obj()).l("code")
-                }.getOrNull() ?: 0
-                if (code in 4000..4099) {
-                    // Kick rotated its Pusher app; ask again and reconnect.
-                    scope.launch {
-                        config = KickApi.pusherConfig(channelId)
-                        ws.close(1000, null)
-                    }
-                }
-            }
-            "App\\Events\\ChatMessageEvent" -> {
-                val data = o["data"].obj()
-                    ?: runCatching { Http.json.parseToJsonElement(o.s("data") ?: "").obj() }.getOrNull()
-                data?.let { ChatMsg.parse(it) }?.let { add(listOf(it)) }
-            }
-        }
     }
 }
 

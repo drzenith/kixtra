@@ -15,7 +15,7 @@ An Android client for Kick, like Xtra is for Twitch. There's no login and no acc
 - `net/Http.kt`: OkHttp, with `WebFetcher` (a hidden WebView) as a fallback when Cloudflare blocks a host.
 - `player/PlayerController.kt`: owns the single ExoPlayer. It also handles live VODs, the live point and LIVE state, the end of a stream and raids, quality, scrub previews and resume positions.
 - `player/PlayerScreen.kt`, `PlayerSheet.kt`: the player UI, plus the expanded and mini player overlay and its drag/collapse animation.
-- `chat/`: `LiveChat` (Pusher), `ReplayChat` (history API), `StreamEvents` (stream stopped and raid events), and `ChatPanel`/`ChatView`.
+- `chat/`: `PusherSocket` (one ref-counted socket per channel; live chat subscribes to `chatrooms.{id}.v2`, `StreamEvents` to `channel.{id}`), `LiveChat`, `ReplayChat` (history API), `StreamEvents` (stream stopped and raid events), and `ChatPanel`/`ChatView`.
 - `data/Store.kt`: SharedPreferences. Resume positions have their own `positions` file, keyed by video id and pruned after 60 days.
 - `ui/`: the screens, `Nav.kt` (`Paged`/`Loadable` state and the back stack) and `Actions.kt`.
 

@@ -493,7 +493,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         raid = null
         if (want == null) return
         events = StreamEvents(
-            want.channel.id, want.channel.chatroomId, want.channel.slug, scope,
+            want.channel.id, want.channel.slug, scope,
             onStreamStopped = {
                 scope.launch {
                     stopSeenFor = want.channel.id
