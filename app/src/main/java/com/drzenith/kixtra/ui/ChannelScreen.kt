@@ -20,7 +20,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +71,7 @@ private fun loadClips(state: Screen.ChannelPage, ch: Channel, scope: CoroutineSc
     state.clips.loadMore(scope) { cursor -> KickApi.channelClips(ch, f.sort, f.time, cursor) }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
     val scope = rememberCoroutineScope()
@@ -126,7 +127,7 @@ fun ChannelScreen(state: Screen.ChannelPage, actions: Actions) {
                 }
             }
             full("tabs") {
-                TabRow(selectedTabIndex = state.tab) {
+                PrimaryTabRow(selectedTabIndex = state.tab) {
                     Tab(selected = state.tab == 0, onClick = { state.tab = 0 }, text = { Text("Videos") })
                     Tab(selected = state.tab == 1, onClick = { state.tab = 1 }, text = { Text("Clips") })
                 }

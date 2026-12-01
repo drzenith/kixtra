@@ -6,7 +6,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
@@ -28,12 +28,13 @@ private fun loadClips(state: Screen.CategoryPage, scope: CoroutineScope) {
     state.clips.loadMore(scope) { cursor -> KickApi.categoryClips(state.slug, f.sort, f.time, cursor) }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun CategoryScreen(state: Screen.CategoryPage, actions: Actions) {
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {
         BackBar(state.name, onBack = { actions.back() })
-        TabRow(selectedTabIndex = state.tab) {
+        PrimaryTabRow(selectedTabIndex = state.tab) {
             Tab(selected = state.tab == 0, onClick = { state.tab = 0 }, text = { Text("Live") })
             Tab(selected = state.tab == 1, onClick = { state.tab = 1 }, text = { Text("Clips") })
         }

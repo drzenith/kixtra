@@ -13,7 +13,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -58,7 +58,7 @@ private data class HomeTab(val label: String, val icon: ImageVector)
 private val TABS = listOf(
     HomeTab("Following", Icons.Filled.Favorite),
     HomeTab("Live", Icons.Filled.PlayArrow),
-    HomeTab("Categories", Icons.Filled.List),
+    HomeTab("Categories", Icons.AutoMirrored.Filled.List),
     HomeTab("Clips", Icons.Filled.Star),
 )
 
