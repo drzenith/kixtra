@@ -6,7 +6,7 @@ An Android client for Kick, like Xtra is for Twitch. There's no login and no acc
 - CI (`.github/workflows/build.yml`) builds a signed release on every push to `main` and publishes it to the `latest` GitHub release. The build number is the CI run number.
 - Signing uses the repo secrets `KIXTRA_KEYSTORE_B64` and `KIXTRA_KEYSTORE_PASSWORD`. Without them a local build falls back to the debug key.
 - Release builds run through R8 (`isMinifyEnabled` and `isShrinkResources`). The WebView JS bridge is kept in `app/proguard-rules.pro`.
-- Local builds: the kixtra cloud environment allows `dl.google.com`, so the Android SDK can be installed (cmdline-tools, `platforms;android-37.0`) and `./gradlew assembleDebug` run. There is no KVM, so no emulator.
+- Local builds: the kixtra cloud environment allows `dl.google.com`, so the Android SDK can be installed (cmdline-tools, `platforms;android-37.0`) and `./gradlew assembleDebug` run (the environment's setup script does this). There is no KVM, so no emulator.
 - To find build errors in CI logs: `gh run view <id> --log-failed | grep -E " e: |What went wrong" -A3`.
 - The user tests on a real phone. A build passing CI isn't proof that something works, so say what hasn't been tested on a device.
 
@@ -31,8 +31,7 @@ An Android client for Kick, like Xtra is for Twitch. There's no login and no acc
 - **Chat:**
   - Live chat comes from Pusher `chatrooms.{chatroomId}.v2`, with the app key from `.../realtime/channels/{id}/chat/connection`.
   - Replay uses `web.kick.com/api/v1/chat/{channelId}/history?start_time=`.
-- **Stream events (Pusher):** `App\Events\StopStreamBroadcast` on `channel.{id}` when a stream ends (verified). An incoming raid shows up as `StreamHostEvent` (`host_username`, `number_viewers`) on the target's chatroom.
-- **Unverified:** the outgoing raid event on the raider's channel (`ChatMoveToSupportedChannelEvent`), which the app reads defensively.
+- **Stream events (Pusher):** `App\Events\StopStreamBroadcast` on `channel.{id}` when a stream ends (verified). A raid is `App\Events\ChatMoveToSupportedChannelEvent` on the raider's `channel.{id}`, with the target in `hosted.slug` (and top-level `slug`); the target's chatroom gets `StreamHostEvent` (`host_username`, `number_viewers`). All verified Dec 2026.
 
 ## Conventions and preferences
 - The user wants a polished Xtra-like UX. Keep UI text short and plain (for example "Stream ended" and nothing more).

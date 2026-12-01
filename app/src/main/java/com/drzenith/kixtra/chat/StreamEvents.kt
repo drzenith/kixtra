@@ -9,10 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -88,23 +85,10 @@ class StreamEvents(
         }
     }
 
-    /** The raided channel: hosted.slug, else a top-level slug, else any other channel's slug. */
-    private fun raidTarget(d: JsonObject): String? {
-        fun ok(s: String?) = s?.takeIf { it.isNotBlank() && !it.equals(ownSlug, true) }
-        ok(d["hosted"].obj()?.s("slug"))?.let { return it }
-        ok(d.s("slug"))?.let { return it }
-        ok(d["target"].obj()?.s("slug"))?.let { return it }
-        val found = mutableListOf<String>()
-        fun walk(e: JsonElement?) {
-            when (e) {
-                is JsonObject -> e.forEach { (k, v) ->
-                    if (k == "slug" && v is JsonPrimitive && v.isString) found += v.content else walk(v)
-                }
-                is JsonArray -> e.forEach { walk(it) }
-                else -> {}
-            }
-        }
-        walk(d)
-        return found.firstNotNullOfOrNull { ok(it) }
-    }
+    /**
+     * The raided channel. Kick sends {"channel":{…raider…},"slug":"target","hosted":{"slug":"target",…}}
+     * on channel.{id} (seen Dec 2026).
+     */
+    private fun raidTarget(d: JsonObject): String? =
+        (d["hosted"].obj()?.s("slug") ?: d.s("slug"))?.takeIf { it.isNotBlank() && !it.equals(ownSlug, true) }
 }
