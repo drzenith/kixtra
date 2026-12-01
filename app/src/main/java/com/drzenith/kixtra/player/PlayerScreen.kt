@@ -30,7 +30,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import com.drzenith.kixtra.R
-import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -310,7 +309,6 @@ fun PlayerScreen(actions: Actions) {
     val onScrub: (ScrubInfo?) -> Unit = { info ->
         if (seekable) {
             scrub = info
-            if (info != null) pc.previewScrub(info.position) else pc.scrubEnded()
         }
     }
 
@@ -323,16 +321,6 @@ fun PlayerScreen(actions: Actions) {
             sheet.videoCoords = it
             if (sheet.fraction == 0f) pc.videoRect.value = it.boundsInWindow().toWindowRect()
         }) {
-            // Hidden surface for the background preview player. Nearly fully transparent: it still
-            // has to be drawn for Android to give it a surface, and frames are copied out of its
-            // buffer (unaffected by the view's alpha).
-            if (seekable) {
-                AndroidView(
-                    factory = { ctx -> TextureView(ctx).also { it.alpha = 0.01f; pc.attachPreview(it) } },
-                    modifier = Modifier.align(Alignment.Center).size(32.dp, 18.dp),
-                    onRelease = { pc.detachPreview(it) },
-                )
-            }
             VideoBox(
                 pc.player, Modifier.fillMaxSize(), useController = true, fullscreen = fullscreen,
                 onFullscreen = ::setFullscreen, onControls = { controlsVisible = it; if (!it) volumeAnchor = null }, bar = bar, onScrub = onScrub,
@@ -474,32 +462,33 @@ private fun ChatResizeHandle(onDrag: (androidx.compose.ui.unit.Dp) -> Unit, onDr
     )
 }
 
-/** Small frame preview + timestamp that follows the scrub position along the seek bar. */
+/** Thumbnail (when Kick has them) + timestamp that follows the scrub position along the seek bar. */
 @Composable
 private fun ScrubPreview(pc: PlayerController, info: ScrubInfo, durationMs: Long) {
     val posMs = info.position
     val track by pc.thumbTrack.collectAsState()
     val sheets by pc.thumbSheets.collectAsState()
-    val frameVersion by pc.frameVersion.collectAsState()
+    val thumbVersion by pc.thumbVersion.collectAsState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val frac = if (durationMs > 0) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
         val w = 160.dp
         val h = 90.dp
         val x = (maxWidth - w) * frac
         val y = (maxHeight - h - 78.dp).coerceAtLeast(4.dp)
+        val t = track
+        val s = sheets
         Column(
-            Modifier.offset(x = x, y = y).width(w),
+            // No thumbnails: just the time, where it would sit under the picture.
+            Modifier.offset(x = x, y = if (s != null || t != null) y else y + h).width(w),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
+            if (s != null || t != null) Box(
                 Modifier.size(w, h).clip(RoundedCornerShape(6.dp)).background(Color.Black),
                 contentAlignment = Alignment.Center,
             ) {
-                val t = track
-                val s = sheets
                 if (s != null) {
                     // A tile from Kick's thumbnail sheets.
-                    val tile = remember(frameVersion, posMs / 60_000) { s.tileFor(posMs) }
+                    val tile = remember(thumbVersion, posMs / 60_000) { s.tileFor(posMs) }
                     if (tile != null) {
                         val (bmp, r) = tile
                         val painter = remember(bmp, r) {
@@ -517,19 +506,6 @@ private fun ScrubPreview(pc: PlayerController, info: ScrubInfo, durationMs: Long
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else {
-                    // Exact checkpoint frame if ready, else the nearest one we have.
-                    val bmp = remember(frameVersion, posMs) { pc.frameFor(pc.checkpointFor(posMs)) }
-                    if (bmp != null) {
-                        Image(
-                            bmp.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
-                    }
                 }
             }
             Column(

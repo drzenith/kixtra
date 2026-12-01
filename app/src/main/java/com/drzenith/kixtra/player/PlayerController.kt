@@ -17,7 +17,6 @@ import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -28,7 +27,6 @@ import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
 import androidx.media3.exoplayer.upstream.ParsingLoadable
 import android.graphics.Bitmap
-import android.view.TextureView
 import com.drzenith.kixtra.net.Http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -84,16 +82,15 @@ sealed class Playable {
 
 data class Quality(val label: String, val height: Int, val fps: Int, val group: TrackGroup, val index: Int)
 
-/**
- * Owns the single ExoPlayer instance. The UI, PiP and the background MediaSession all share it,
- * so playback carries on when the app is in the background.
- */
-private const val CHECKPOINTS = 100
-
 /** Kick's recordings get a thumbnail once a minute (checked across many VODs, Dec 2026). */
 private const val THUMB_INTERVAL_MS = 60_000L
 private const val SHEET_COLS = 5
 private const val SHEET_TILES = 250
+
+/**
+ * Owns the single ExoPlayer instance. The UI, PiP and the background MediaSession all share it,
+ * so playback carries on when the app is in the background.
+ */
 
 class PlayerController(private val context: Context, private val store: Store) {
     private val tag = "PlayerController"
@@ -424,7 +421,7 @@ class PlayerController(private val context: Context, private val store: Store) {
         Log.i(tag, "stream ended")
         saveProgress()
         refreshJob?.cancel()
-        releasePreview()
+        clearThumbs()
         player.stop()
         loading.value = false
         error.value = null
@@ -737,7 +734,6 @@ class PlayerController(private val context: Context, private val store: Store) {
                     }
                 }
                 lastRefreshAt = System.currentTimeMillis()
-                currentUrl = url
                 currentIsHls = p !is Playable.ClipItem || url.contains(".m3u8")
                 val meta = MediaMetadata.Builder()
                     .setTitle(metaTitle)
@@ -789,9 +785,10 @@ class PlayerController(private val context: Context, private val store: Store) {
                 applyVideoDisabled()
                 player.prepare()
                 player.play()
-                if (p.seekable && previewUrl != url) {
-                    releasePreview()
-                    startPreviews(url, startPositionMs ?: player.currentPosition)
+                if (p.seekable && thumbsUrl != url) {
+                    clearThumbs()
+                    thumbsUrl = url
+                    startThumbs(url)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -956,8 +953,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     //    scrubbing never waits on the network.
     //  * Live (no sheets yet): one full 1080p JPEG per minute (thumb<n>.jpg, ~175 KB). Loaded on
     //    demand while scrubbing; an evenly spaced set is preloaded on Wi-Fi only.
-    //  * Anything else (signed playlists): a hidden, muted, lowest-quality player walks through
-    //    100 checkpoints and keeps a small frame of each. On mobile data only on demand.
+    // Anything else (a signed playlist) gets no preview image, just the time.
 
     /**
      * Kick's thumbnail sheets for a finished VOD: 5 columns x 50 rows of 16:9 tiles. Sheets are
@@ -993,7 +989,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                 if (bmp == null || thumbSheets.value !== this@ThumbSheets) return@launch
                 while (decoded.size >= 2) decoded.remove(decoded.keys.first())
                 decoded[sheet] = bmp
-                frameVersion.value++
+                thumbVersion.value++
             }
         }
     }
@@ -1010,9 +1006,12 @@ class PlayerController(private val context: Context, private val store: Store) {
     }
 
     val thumbSheets = MutableStateFlow<ThumbSheets?>(null)
+
+    /** Bumped when a sheet finishes decoding, so the preview recomposes. */
+    val thumbVersion = MutableStateFlow(0)
+    private var thumbsUrl: String? = null
     val thumbTrack = MutableStateFlow<ThumbTrack?>(null)
     private var thumbJob: Job? = null
-    private var preloadJob: Job? = null
 
     private suspend fun fetchBytes(url: String, head: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
         runCatching {
@@ -1033,12 +1032,8 @@ class PlayerController(private val context: Context, private val store: Store) {
         return dur
     }
 
-    /** Starts preparing previews for the VOD that just started. */
-    private fun startPreviews(url: String, positionMs: Long) {
-        thumbJob?.cancel()
-        preloadJob?.cancel()
-        thumbSheets.value = null
-        thumbTrack.value = null
+    /** Starts fetching thumbnails for the VOD that just started. */
+    private fun startThumbs(url: String) {
         thumbJob = scope.launch {
             val dur = awaitDuration()
             if (dur <= 0) return@launch
@@ -1070,11 +1065,8 @@ class PlayerController(private val context: Context, private val store: Store) {
                     }
                     return@launch
                 }
-                Log.i(tag, "No thumbnails under $root; using video previews")
             }
-            // Video-frame fallback: warm the preview player; preload all checkpoints on Wi-Fi only.
-            previewSeek(positionMs)
-            if (!isMetered()) preloadJob = scope.launch { preloadCheckpoints() }
+            Log.i(tag, "No thumbnails for this video")
         }
     }
 
@@ -1082,157 +1074,17 @@ class PlayerController(private val context: Context, private val store: Store) {
         (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).isActiveNetworkMetered
     }.getOrDefault(true)
 
-    private var currentUrl: String? = null
     private var currentIsHls = true
-    private var preview: ExoPlayer? = null
-    private var previewUrl: String? = null
-    private var previewView: TextureView? = null
 
-    /** True while the user is dragging the seek bar (background preloading steps aside). */
-    @Volatile private var scrubbing = false
-    private var pendingCheckpoint = -1
-    private var frameWaiter: kotlinx.coroutines.CompletableDeferred<Unit>? = null
-
-    /** One small frame per checkpoint (at most 101 entries, ~15 MB worst case). */
-    private val frameCache = HashMap<Int, Bitmap>()
-
-    /** Bumped whenever a new frame is cached, so the preview recomposes. */
-    val frameVersion = MutableStateFlow(0)
-
-    /**
-     * Spacing of preview checkpoints, fixed when previews start: a live VOD keeps getting longer,
-     * and frames already cached must keep meaning the same spot (later parts get more checkpoints).
-     */
-    private var checkpointStepMs = 0L
-
-    private fun checkpointStep(): Long {
-        if (checkpointStepMs <= 0 && player.duration > 0) checkpointStepMs = (player.duration / CHECKPOINTS).coerceAtLeast(1_000)
-        return checkpointStepMs.coerceAtLeast(1_000)
-    }
-
-    fun checkpointFor(positionMs: Long): Int {
-        if (player.duration <= 0) return 0
-        val step = checkpointStep()
-        return ((positionMs + step / 2) / step).toInt().coerceIn(0, (player.duration / step).toInt())
-    }
-
-    /** The cached frame for a checkpoint, or the nearest one we have so far. */
-    fun frameFor(checkpoint: Int): Bitmap? {
-        frameCache[checkpoint]?.let { return it }
-        val nearest = frameCache.keys.minByOrNull { abs(it - checkpoint) } ?: return null
-        return frameCache[nearest]
-    }
-
-    private fun previewPlayer(): ExoPlayer = preview ?: ExoPlayer.Builder(
-        context,
-        DefaultRenderersFactory(context).setEnableDecoderFallback(true),
-    )
-        // Only ever needs one frame: keep the buffer tiny so each preview loads fast.
-        .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(1_000, 2_000, 250, 500).build())
-        .build().also { pp ->
-        pp.volume = 0f
-        pp.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        pp.trackSelectionParameters = pp.trackSelectionParameters.buildUpon()
-            .setForceLowestBitrate(true)
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-            .build()
-        pp.addListener(object : Player.Listener {
-            override fun onRenderedFirstFrame() {
-                val cp = pendingCheckpoint
-                val view = previewView
-                if (cp >= 0 && view != null) {
-                    runCatching { view.getBitmap(256, 144) }.getOrNull()?.let { bmp ->
-                        frameCache[cp] = bmp
-                        frameVersion.value++
-                    }
-                }
-                frameWaiter?.complete(Unit)
-            }
-        })
-        preview = pp
-    }
-
-    private suspend fun preloadCheckpoints() {
-        if (awaitDuration() <= 0) return
-        val start = checkpointFor(player.currentPosition)
-        val order = (0..CHECKPOINTS).sortedBy { abs(it - start) }.toMutableList()
-        var attempts = 0
-        while (order.isNotEmpty() && attempts < CHECKPOINTS * 2) {
-            while (scrubbing || previewView == null) delay(300)
-            val idx = order.removeAt(0)
-            if (frameCache.containsKey(idx)) continue
-            attempts++
-            val waiter = kotlinx.coroutines.CompletableDeferred<Unit>()
-            frameWaiter = waiter
-            loadCheckpoint(idx)
-            kotlinx.coroutines.withTimeoutOrNull(6_000) { waiter.await() }
-            if (!frameCache.containsKey(idx) && attempts < CHECKPOINTS * 2) order.add(idx)
-        }
-    }
-
-    private fun loadCheckpoint(idx: Int) {
-        pendingCheckpoint = idx
-        previewSeek((idx * checkpointStep()).coerceAtMost((player.duration - 1).coerceAtLeast(0)))
-    }
-
-    /** Called while the seek bar is dragged: loads that checkpoint now if it isn't cached yet. */
-    fun previewScrub(positionMs: Long) {
-        scrubbing = true
-        if (thumbSheets.value != null || thumbTrack.value != null || player.duration <= 0) return
-        val idx = checkpointFor(positionMs)
-        if (frameCache.containsKey(idx) || idx == pendingCheckpoint) return
-        loadCheckpoint(idx)
-    }
-
-    fun scrubEnded() {
-        scrubbing = false
-    }
-
-    private fun previewSeek(positionMs: Long) {
-        val url = currentUrl ?: return
-        val pp = previewPlayer()
-        if (previewUrl != url) {
-            val item = MediaItem.Builder().setUri(url)
-                .apply { if (currentIsHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
-                .build()
-            pp.setMediaItem(item, positionMs)
-            pp.prepare()
-            previewUrl = url
-        } else {
-            pp.seekTo(positionMs)
-        }
-        pp.playWhenReady = false
-    }
-
-    /** The hidden view the preview player renders into (frames are copied out of it). */
-    fun attachPreview(view: TextureView) {
-        previewView = view
-        previewPlayer().setVideoTextureView(view)
-    }
-
-    fun detachPreview(view: TextureView) {
-        if (previewView === view) previewView = null
-        preview?.clearVideoTextureView(view)
-    }
-
-    private fun releasePreview() {
+    private fun clearThumbs() {
         thumbJob?.cancel()
-        preloadJob?.cancel()
         thumbSheets.value = null
         thumbTrack.value = null
-        preview?.release()
-        preview = null
-        previewUrl = null
-        pendingCheckpoint = -1
-        checkpointStepMs = 0L
-        frameWaiter = null
-        frameCache.clear()
-        frameVersion.value++
+        thumbsUrl = null
     }
 
     fun stop() {
-        releasePreview()
-        currentUrl = null
+        clearThumbs()
         saveProgress()
         resolveJob?.cancel()
         loadJob?.cancel()
