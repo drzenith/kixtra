@@ -18,7 +18,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
@@ -87,6 +86,10 @@ private const val THUMB_INTERVAL_MS = 60_000L
 private const val SHEET_COLS = 5
 private const val SHEET_TILES = 250
 
+/** Default live delay behind real time: past the worst lag measured across 16 streams (34-46s, Dec 2026). */
+private const val LIVE_DELAY_MS = 50_000L
+private const val LIVE_LAG_CAP_MS = 75_000L
+
 /**
  * Owns the single ExoPlayer instance. The UI, PiP and the background MediaSession all share it,
  * so playback carries on when the app is in the background.
@@ -141,60 +144,45 @@ class PlayerController(private val context: Context, private val store: Store) {
      */
     val atLive = MutableStateFlow(false)
 
-    private fun targetDurationMs(): Long =
-        ((player.currentManifest as? HlsManifest)?.mediaPlaylist?.targetDurationUs ?: 0L) / 1000
+    // Where "live" is in a live VOD. Kick adds video to a live recording in batches (2-4 segments,
+    // every ~20-50s), so the newest video trails real time by ~1s right after a batch and by up
+    // to ~46s just before the next (measured Dec 2026). The live point is therefore a fixed delay
+    // behind real time (the playlist's timestamps give it) that's deeper than the worst lag seen:
+    // playing at 1x from there never reaches the end, wherever in the cycle you joined.
 
-    // How often the live VOD actually grows (Kick adds video in batches, e.g. every ~30s).
-    private var growthItem: Playable? = null
-    private var lastGrowthDuration = 0L
-    private var lastGrowthAt = 0L
-    private val growthGaps = ArrayDeque<Long>()
+    /** Deepest lag of the newest video behind real time seen for this stream. */
+    private var peakEndLagMs = 0L
+    private var peakItem: Playable? = null
 
-    private fun trackGrowth(p: Playable) {
-        if (growthItem != p) {
-            growthItem = p
-            lastGrowthDuration = 0L
-            lastGrowthAt = 0L
-            growthGaps.clear()
-        }
-        val d = player.duration
-        if (d > lastGrowthDuration + 500) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (lastGrowthAt > 0 && lastGrowthDuration > 0) {
-                growthGaps.addLast(now - lastGrowthAt)
-                if (growthGaps.size > 5) growthGaps.removeFirst()
-            }
-            lastGrowthAt = now
-            lastGrowthDuration = d
-        }
+    /** How far the newest video trails real time (null if the playlist has no timestamps). */
+    private fun endLagMs(): Long? {
+        val off = player.currentLiveOffset // real time minus the current position's timestamp
+        if (off == C.TIME_UNSET || player.duration <= 0) return null
+        return off - (player.duration - player.currentPosition)
     }
 
-    /** Longest recent gap between the video growing (falls back to the segment length). */
-    private fun growthCadenceMs(): Long = growthGaps.maxOrNull() ?: targetDurationMs()
-
-    /**
-     * How far behind the newest part "live" sits: one growth step plus a little slack, so playback
-     * never reaches the end before the next batch of video arrives (the player's own default is
-     * three segments, ~1 minute).
-     */
-    /**
-     * How far behind the stream's real "now" a position is. The playlist grows in batches, so
-     * "time left in the playlist" saw-tooths while you play at 1x; adding the time since it last
-     * grew gives a steady number. (At 1x you never get closer to live, so LIVE is only entered by
-     * Go live, catching up at >1x, or skipping forward to it, never by just playing.)
-     */
-    private fun liveLagMs(positionMs: Long): Long {
-        val since = if (lastGrowthAt > 0) {
-            (android.os.SystemClock.elapsedRealtime() - lastGrowthAt).coerceIn(0, growthCadenceMs())
-        } else 0L
-        return player.duration + since - positionMs
+    /** Learns how far behind real time the newest video gets (called a few times a second). */
+    private fun trackEndLag(p: Playable) {
+        if (peakItem != p) {
+            peakItem = p
+            peakEndLagMs = 0L
+        }
+        val lag = endLagMs() ?: return
+        // Capped, so a playlist that stopped updating (no network) can't push live far back.
+        if (lag in (peakEndLagMs + 1)..LIVE_LAG_CAP_MS) peakEndLagMs = lag
     }
 
-    /** Largest lag that still counts as live: the live point plus one growth step, plus slack. */
-    private fun liveLagLimitMs(): Long = liveEdgeOffsetMs() + growthCadenceMs() + 1_500
+    /** The live point as a delay behind real time. */
+    private fun liveDelayMs(): Long = maxOf(LIVE_DELAY_MS, peakEndLagMs + 4_000)
 
-    private fun liveEdgeOffsetMs(): Long =
-        maxOf(targetDurationMs() + 2_000, growthCadenceMs() + 3_000).coerceIn(4_000, 60_000)
+    /** How far before the end of the playlist the live point is right now. */
+    private fun liveEdgeOffsetMs(): Long {
+        val endLag = endLagMs() ?: return LIVE_DELAY_MS
+        return (liveDelayMs() - endLag).coerceAtLeast(4_000)
+    }
+
+    /** How far behind live a position is (0 = at the live point). */
+    private fun behindLiveMs(positionMs: Long): Long = player.duration - positionMs - liveEdgeOffsetMs()
 
     val current = MutableStateFlow<Playable?>(null)
     val error = MutableStateFlow<String?>(null)
@@ -298,7 +286,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                     }
                     newPosition.positionMs < oldPosition.positionMs -> atLive.value = false
                     // Skipped forward to (about) as close as live gets.
-                    liveLagMs(newPosition.positionMs) <= liveLagLimitMs() -> atLive.value = true
+                    behindLiveMs(newPosition.positionMs) <= 3_000 -> atLive.value = true
                 }
             }
 
@@ -406,7 +394,7 @@ class PlayerController(private val context: Context, private val store: Store) {
     private fun nearLive(p: Playable): Boolean = when (p) {
         is Playable.Live -> true
         is Playable.Vod -> p.growing && (atLive.value ||
-            player.duration - player.currentPosition < liveEdgeOffsetMs() + growthCadenceMs() + 30_000)
+            behindLiveMs(player.currentPosition) < 60_000)
         else -> false
     }
 
@@ -553,7 +541,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                 while (true) {
                     delay(250)
                     if (player.duration <= 0) continue
-                    trackGrowth(p)
+                    trackEndLag(p)
                     val remaining = player.duration - player.currentPosition
                     val edge = liveEdgeOffsetMs()
                     if (player.playbackParameters.speed > 1f && remaining <= edge) {
@@ -562,7 +550,7 @@ class PlayerController(private val context: Context, private val store: Store) {
                         player.setPlaybackSpeed(1f)
                         atLive.value = true
                         notice.value = "Caught up to live, playing at 1x"
-                    } else if (atLive.value && liveLagMs(player.currentPosition) > liveLagLimitMs() + 10_000) {
+                    } else if (atLive.value && behindLiveMs(player.currentPosition) > 15_000) {
                         // Fell well behind (e.g. a long buffer): no longer live.
                         atLive.value = false
                     }
@@ -763,16 +751,13 @@ class PlayerController(private val context: Context, private val store: Store) {
                     )
                     val src = hlsFactory.createMediaSource(builder.build())
                     if (p.startAtLive && startPositionMs == null) {
-                        // Default position of a growing playlist is ~3 segments back; once the
-                        // playlist is loaded, move to our closer live point.
+                        // The player's default start (~3 segments from the end) can be too close to
+                        // the end; once the playlist is loaded, move to the live point.
                         player.setMediaSource(src)
                         player.setPlaybackSpeed(1f)
                         val target = p
                         scope.launch {
-                            if (awaitDuration() > 0 && current.value == target) {
-                                if (player.duration - player.currentPosition > liveEdgeOffsetMs() + 2_000) goLive()
-                                else atLive.value = true
-                            }
+                            if (awaitDuration() > 0 && current.value == target) goLive()
                         }
                     } else {
                         player.setMediaSource(src, startPositionMs ?: resumePosition(p))
